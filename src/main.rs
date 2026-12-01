@@ -8,9 +8,11 @@ mod handoff;
 mod input;
 mod manager;
 mod mcp;
+mod plan;
 mod provider;
 mod session;
 mod ui;
+mod worker;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -48,6 +50,11 @@ struct Cli {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let app = app_name::from_process(app_name::prescan_flag(&args).as_deref());
+    // A CLI hook runs `<exe> hook plan`. It does not start the TUI.
+    if args.windows(2).any(|w| w[0] == "hook" && w[1] == "plan") {
+        plan::run_hook(&session::hook_url_var(&app));
+        return Ok(());
+    }
     let cmd = Cli::command()
         .name(app.clone())
         .bin_name(app.clone())

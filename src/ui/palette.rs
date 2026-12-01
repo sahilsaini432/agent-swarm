@@ -79,9 +79,14 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ("s", "Send a prompt to a different session"),
         ("r", "Rename this session"),
         ("h", "Handoff: move this session to a different provider"),
-        ("u", "Cancel the handoff of this session"),
+        ("u", "Cancel the handoff or discard the plan of this session"),
+        ("w", "Start a worker for one task. This session gets its report"),
+        ("P", "Plan: start a planner session for a task"),
+        ("m", "Plan: ask this session for a plan from its conversation"),
+        ("o", "Plan: examine the plan of this session and send it to an agent"),
         ("x", "Close this session"),
         ("b", "Show or hide the folder and heading in the sidebar"),
+        ("< >", "Make the sidebar narrower or wider (or drag its right border)"),
         ("q", "Quit"),
         (p.as_str(), "Send the prefix key to the agent"),
         ("?", "This help"),
@@ -94,9 +99,23 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ]));
     }
     lines.push(Line::raw(""));
+    lines.push(Line::raw("Alt+PageUp / Alt+PageDown (or Ctrl+Shift+Up / Down): previous / next session (no prefix key)."));
     lines.push(Line::raw("Mouse: click a sidebar entry to select it. Click + for a new session."));
     lines.push(Line::raw(format!("MCP server: {}/s/<id>/mcp", m.mcp_base)));
-    let rect = centered(area, 72, lines.len() as u16 + 2);
+    // Wrap long lines. Count the wrapped rows to size the box.
+    let width = 100.min(area.width);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows_needed: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner))
+        .sum();
+    let height = (rows_needed as u16 + 2).min(area.height);
+    let rect = centered(area, width, height);
     f.render_widget(Clear, rect);
-    f.render_widget(Paragraph::new(lines).block(frame(" Help (any key = close) ")), rect);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(frame(" Help (any key = close) ")),
+        rect,
+    );
 }

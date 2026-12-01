@@ -14,6 +14,13 @@ pub const DEFAULT_CONFIG: &str = r##"# Config for the AI CLI multiplexer.
 #   {session_id}      the id of the session
 #   {mcp_url}         the URL of the MCP server for this session
 #   {mcp_config_file} the file that holds the expanded `mcp_config`
+#   {hook_settings_file} the file that holds the expanded `hook_settings`
+#   {exe}             the path of this program, with / as the separator
+#
+# Plan mode fields:
+#   plan_args      extra args for a planner session (the native plan mode of the CLI)
+#   hook_settings  JSON settings with a hook that sends a finished plan to this program
+#   hook_args      extra args that give the hook settings file to the CLI
 
 # The key that starts a command. Format: "ctrl-<letter>".
 prefix = "ctrl-a"
@@ -29,6 +36,11 @@ color = "#d97757"
 command = "claude"
 mcp_config = '{"mcpServers":{"{app}":{"type":"http","url":"{mcp_url}"}}}'
 mcp_args = ["--mcp-config", "{mcp_config_file}"]
+plan_args = ["--permission-mode", "plan"]
+# When Claude finishes a plan (ExitPlanMode), this hook asks the user in the
+# multiplexer: continue in Claude, or send the plan to a different agent.
+hook_settings = '{"hooks":{"PreToolUse":[{"matcher":"ExitPlanMode","hooks":[{"type":"command","command":"\"{exe}\" --name {app} hook plan","timeout":600}]}]}}'
+hook_args = ["--settings", "{hook_settings_file}"]
 
 [[provider]]
 name = "opencode"
@@ -160,6 +172,22 @@ mod tests {
         assert_eq!(cfg.provider("Git Bash").unwrap().name, "gitbash");
         assert!(!cfg.provider("gitbash").unwrap().has_mcp());
         assert_eq!(cfg.provider("opencode").unwrap().mcp_env["OPENCODE_CONFIG"], "{mcp_config_file}");
+        let claude = cfg.provider("claude").unwrap();
+        assert_eq!(claude.plan_args, ["--permission-mode", "plan"]);
+        assert!(claude.has_hooks() && !cfg.provider("opencode").unwrap().has_hooks());
+        // The hook settings must be valid JSON after the expansion.
+        let v = crate::provider::Vars {
+            app: "crew",
+            session_id: "s1",
+            mcp_url: "",
+            mcp_config_file: "",
+            hook_settings_file: "",
+            exe: "C:/Program Files/crew/crew.exe",
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&crate::provider::expand(&claude.hook_settings, &v)).unwrap();
+        let cmd = &json["hooks"]["PreToolUse"][0]["hooks"][0]["command"];
+        assert_eq!(cmd, "\"C:/Program Files/crew/crew.exe\" --name crew hook plan");
     }
 
     #[test]

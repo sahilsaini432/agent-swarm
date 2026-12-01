@@ -74,6 +74,9 @@ pub struct Session {
     exited: bool,
     idle_ms: u64,
     mcp_file: Option<PathBuf>,
+    hook_file: Option<PathBuf>,
+    /// The id of the session that started this one by a handoff, or `None`.
+    pub parent: Option<String>,
 }
 
 /// Settings that `Session::spawn` needs.
@@ -86,6 +89,8 @@ pub struct SpawnOpts<'a> {
     pub cols: u16,
     pub mcp_url: String,
     pub idle_ms: u64,
+    /// Args after the provider args, for example the `plan_args` of a planner.
+    pub extra_args: Vec<String>,
 }
 
 impl Session {
@@ -96,12 +101,22 @@ impl Session {
             .context("cannot open a pseudo-terminal")?;
 
         let mcp_file = if o.provider.has_mcp() {
-            Some(mcp_file_path(o.app, &o.id))
+            Some(temp_file_path(o.app, "mcp", &o.id))
         } else {
             None
         };
         let mcp_file_str = mcp_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        let vars = Vars { app: o.app, session_id: &o.id, mcp_url: &o.mcp_url, mcp_config_file: &mcp_file_str };
+        let hook_file = o.provider.has_hooks().then(|| temp_file_path(o.app, "hooks", &o.id));
+        let hook_file_str = hook_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let exe = provider::exe_path();
+        let vars = Vars {
+            app: o.app,
+            session_id: &o.id,
+            mcp_url: &o.mcp_url,
+            mcp_config_file: &mcp_file_str,
+            hook_settings_file: &hook_file_str,
+            exe: &exe,
+        };
 
         let (program, pre_args) = resolve_program(&o.provider.command);
         let mut cmd = CommandBuilder::new(&program);
@@ -122,12 +137,12 @@ impl Session {
         for (k, v) in &o.provider.env {
             cmd.env(k, provider::expand(v, &vars));
         }
+        // The `hook plan` command reads this URL. The route exists for each
+        // session, also if the provider has no MCP config.
+        let hook_url = o.mcp_url.strip_suffix("/mcp").map(|b| format!("{b}/plan-hook")).unwrap_or_default();
+        cmd.env(hook_url_var(o.app), hook_url);
         if let Some(file) = &mcp_file {
-            if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(file, provider::expand(&o.provider.mcp_config, &vars))
-                .with_context(|| format!("cannot write {}", file.display()))?;
+            write_temp(file, &provider::expand(&o.provider.mcp_config, &vars))?;
             cmd.env(format!("{}_MCP_URL", env_prefix(o.app)), &o.mcp_url);
             for a in &o.provider.mcp_args {
                 cmd.arg(provider::expand(a, &vars));
@@ -135,6 +150,15 @@ impl Session {
             for (k, v) in &o.provider.mcp_env {
                 cmd.env(k, provider::expand(v, &vars));
             }
+        }
+        if let Some(file) = &hook_file {
+            write_temp(file, &provider::expand(&o.provider.hook_settings, &vars))?;
+            for a in &o.provider.hook_args {
+                cmd.arg(provider::expand(a, &vars));
+            }
+        }
+        for a in &o.extra_args {
+            cmd.arg(provider::expand(a, &vars));
         }
 
         let child = pair
@@ -168,6 +192,8 @@ impl Session {
             exited: false,
             idle_ms: o.idle_ms,
             mcp_file,
+            hook_file,
+            parent: None,
         })
     }
 
@@ -244,14 +270,16 @@ impl Session {
         self.provider.display_name().to_string()
     }
 
-    /// Returns the name that the user set, or the heading that the agent put
-    /// in the window title.
-    /// Returns `None` if there is no custom name and no title, or if the title
-    /// is only the name of the program (for example "opencode").
+    /// Returns the name that the user set with rename, or the last part of the
+    /// working folder if there is no custom name.
+    pub fn name(&self) -> String {
+        self.custom_name.clone().unwrap_or_else(|| self.folder())
+    }
+
+    /// Returns the heading that the agent put in the window title.
+    /// Returns `None` if there is no title, or if the title is only the name
+    /// of the program (for example "opencode").
     pub fn heading(&self) -> Option<String> {
-        if let Some(name) = &self.custom_name {
-            return Some(name.clone());
-        }
         let title = self.parser.lock().ok()?.callbacks().title.clone();
         let p = &self.provider;
         let generic = [p.name.as_str(), p.label.as_str(), p.command.as_str()];
@@ -316,7 +344,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        if let Some(f) = &self.mcp_file {
+        for f in [&self.mcp_file, &self.hook_file].into_iter().flatten() {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -375,8 +403,23 @@ pub fn env_prefix(app: &str) -> String {
     app.to_ascii_uppercase().replace('-', "_")
 }
 
-fn mcp_file_path(app: &str, id: &str) -> PathBuf {
-    std::env::temp_dir().join(app).join(format!("mcp-{id}.json"))
+/// Returns the name of the env var that holds the URL for the plan hook,
+/// for example "AGENT_SWARM_PLAN_HOOK_URL".
+pub fn hook_url_var(app: &str) -> String {
+    format!("{}_PLAN_HOOK_URL", env_prefix(app))
+}
+
+/// Returns a temp file for a session, for example `<temp>/<app>/mcp-s1.json`.
+fn temp_file_path(app: &str, kind: &str, id: &str) -> PathBuf {
+    std::env::temp_dir().join(app).join(format!("{kind}-{id}.json"))
+}
+
+/// Writes `text` to `file` and makes its folder first.
+fn write_temp(file: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, text).with_context(|| format!("cannot write {}", file.display()))
 }
 
 /// Reads the PTY output on a thread. It sends the bytes to the parser and

@@ -24,6 +24,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
         let color = parse_color(&s.provider.color);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{} {}", m.selected + 1, s.title()), Style::default().fg(color)));
+        if let Some(n) = &s.custom_name {
+            spans.push(Span::styled(format!(" · {n}"), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
+        }
         if let Some(h) = s.heading() {
             spans.push(Span::styled(format!(" · {h}"), Style::default().fg(Color::White)));
         }

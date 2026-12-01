@@ -2,10 +2,12 @@
 
 `agent-swarm` is a terminal multiplexer for AI CLI agents. It runs Claude Code, opencode, GitHub Copilot CLI, Qwen Code and other CLIs in one terminal.
 
-- A nav bar on the left shows one entry for each open session. Each entry shows the folder of the session and the heading that the agent gives to its current task. Click an entry, or use the keys, to view that session.
+- A nav bar on the left shows one entry for each open session. Each entry shows the folder of the session and the heading that the agent gives to its current task. A session that a handoff starts appears under its parent, indented with a `└` mark for each level. Click an entry, or use the keys, to view that session.
 - You can send a prompt from one session to a different session.
 - Agents can send tasks to other sessions through a local MCP server.
 - A handoff moves a session to a different provider. The old agent writes a compact summary of its context, and the new agent continues from that summary.
+- A session can start a worker for one task. When the worker finishes, the parent session gets its report and a git snapshot, and tells you about the changes.
+- Plan mode: one session (model) writes an implementation plan. You examine and edit the plan, then send it to a different session (model) that implements it.
 
 ```
 +----------------------------+--------------------------------+
@@ -23,7 +25,7 @@
 
 The heading comes from the terminal window title that the agent sets (OSC 0 or OSC 2). Claude Code sets a short heading for each task. If an agent sets no title, the entry shows the provider name. Press `Ctrl+A`, then `b`, to change between the wide sidebar and a compact sidebar with icons only.
 
-Status dots: `○` starting, yellow `●` busy, green `●` idle, red `✕` exited. A cyan number shows the queued prompts. A magenta `→` shows a handoff in progress.
+Status dots: `○` starting, yellow `●` busy, green `●` idle, red `✕` exited. A cyan number shows the queued prompts. A magenta `→` shows a handoff in progress. A blue `⚙` shows a worker that works on its task, and a green `✓` shows a worker that finished. A blue `⚙2` on a parent shows the number of its active workers. A magenta `P` shows a session that writes a plan, and `P✓` shows a plan that waits for your review.
 
 ## Install
 
@@ -59,12 +61,19 @@ All keys go to the selected agent. To give a command to `agent-swarm`, press the
 | `s` | Send a prompt to a different session |
 | `r` | Rename this session. An empty name resets it to the heading of the agent |
 | `h` | Handoff: move this session to a different provider |
-| `u` | Cancel the handoff of this session |
+| `u` | Cancel the handoff or discard the plan of this session |
+| `w` | Start a worker for one task. This session gets its report |
+| `P` | Plan: start a planner session for a task |
+| `m` | Plan: ask this session for a plan from its conversation |
+| `o` | Plan: examine the plan of this session and send it to an agent |
 | `x` | Close this session |
 | `b` | Show or hide the folder and heading in the sidebar |
+| `<` / `>` | Make the sidebar narrower or wider. You can also drag its right border with the mouse. |
 | `q` | Quit |
 | `Ctrl+A` | Send `Ctrl+A` to the agent |
 | `?` | Help |
+
+To select the previous or next session without the prefix key, press `Alt+PageUp` or `Alt+PageDown`. `Ctrl+Shift+Up` and `Ctrl+Shift+Down` also work, but Windows Terminal uses these keys to scroll by default.
 
 In the prompt box, `Enter` sends the prompt. `Alt+Enter` or `Ctrl+J` adds a new line.
 
@@ -78,10 +87,14 @@ Each session gets its own MCP URL: `http://127.0.0.1:<port>/s/<session id>/mcp`.
 
 | Tool | Function |
 |---|---|
-| `list_sessions` | Lists all sessions with the folder (`cwd`) and the heading (`title`) of each. Your own session has `"you": true`. |
+| `list_sessions` | Lists all sessions with the folder (`cwd`), the heading (`title`) and the parent session of each. Your own session has `"you": true`. |
 | `send_to_session(target, prompt)` | Puts a task on the queue of a different session. |
 | `read_session_output(target, lines)` | Returns the last lines of the screen of a different session. |
 | `submit_handoff(summary)` | The source agent gives its summary during a handoff. |
+| `start_worker(task, provider?)` | Starts a worker session for one task in your folder. The default provider is your own provider. |
+| `list_workers` | Lists your workers with their state (`running`, `reporting`, `done`) and session status. |
+| `finish_task(report)` | The worker gives its report to the parent session. |
+| `submit_plan(plan)` | The planner gives its implementation plan. The user examines it and sends it to an agent. |
 
 A `target` is a session number (`"2"`), a session id (`"s3"`) or a provider name (`"opencode"`).
 
@@ -93,9 +106,46 @@ Example prompt for Claude Code: "Use list_sessions. Then send the opencode sessi
 2. `agent-swarm` asks the current agent for a summary. The summary has these parts: goal, decisions, files, current state, open tasks and next step.
 3. The agent calls `submit_handoff`. If the agent has no MCP, it writes the summary to `.agent-swarm/handoff-<id>.md` in the working folder.
 4. `agent-swarm` starts the new provider in the same folder and sends it the summary.
-5. The old session stays open. Close it with `Ctrl+A x`.
+5. The new session appears under the old session in the nav bar, indented with a `└` mark. A handoff of a handoff indents one level more.
+6. The old session stays open. Close it with `Ctrl+A x`. A child whose parent closes keeps its place in the nav bar.
 
 If no summary arrives in 5 minutes, the handoff stops.
+
+### Workers
+
+1. Start a worker in one of these two ways:
+   - Ask the agent, for example: "Start a worker that writes tests for `src/parser.rs`." The agent calls `start_worker`.
+   - Press `Ctrl+A`, then `w`. Select the provider, then type the task.
+2. `agent-swarm` starts the worker in the folder of the parent. The worker appears under the parent in the nav bar.
+3. `agent-swarm` records `git status --short` and `git diff --stat` before the task.
+4. The worker does the task. Then it calls `finish_task`. If the agent has no MCP, it writes the report to `.agent-swarm/worker-<id>.md`.
+5. `agent-swarm` records the git snapshot again. It sends a WORKER REPORT prompt with the report and the two snapshots to the parent.
+6. The parent examines the changes and gives you a report of the changes.
+
+The parent can use `list_workers` and `read_session_output` to see the progress. If the worker session closes before it gives a report, the parent gets a report that says this. The worker uses the same folder as the parent, so the two agents can change the same files.
+
+### Plan mode
+
+A planner writes a plan. It does not change files. You examine the plan, then send it to an executor: a new session of any provider, or an open session.
+
+Start a plan in one of these three ways:
+
+1. **New planner.** Press `Ctrl+A`, then `P`. Select the provider, then type the task. The planner starts in the folder of the current session, with the `plan_args` of its provider. For Claude Code, `plan_args` starts the native plan mode (`--permission-mode plan`).
+2. **Open session.** Press `Ctrl+A`, then `m`. The agent writes a plan from its conversation. If the agent already wrote a plan (for example in the plan mode of its CLI), it gives that plan without changes.
+3. **Claude Code approval hook.** Start a normal Claude Code session and switch it to plan mode (`Shift+Tab`). When Claude finishes the plan, `agent-swarm` opens its review before the approval menu of Claude. No key is necessary.
+
+The planner gives the plan with `submit_plan`. If the agent has no MCP, it writes the plan to `.agent-swarm/plan-<id>.md`. The plan file is always in that folder.
+
+**Review.** When a plan is ready, press `Ctrl+A`, then `o`. The review lists:
+
+- `Continue in <CLI>`: only for the approval hook. The CLI shows its own approval menu.
+- each open session and each provider: send the plan to it. A new session starts in the folder of the planner and appears under the planner in the nav bar.
+- `Open the plan file in the default editor`: edit the plan. Save it, then select the executor. `agent-swarm` reads the file again before it sends the plan.
+- `Discard the plan`.
+
+The executor gets an EXECUTE PLAN prompt with the plan. If you send a plan from the approval hook, Claude gets the message that the plan went to a different agent, and it does not implement the plan. `Esc` in the review of the approval hook is the same as `Continue`. The hook waits for 10 minutes at most.
+
+**Without the hook.** If you use the plan mode of a CLI without the hook, do not approve the plan in the CLI. Approval makes the agent implement the plan in the same session. Select the option that keeps the plan mode (in Claude Code, "No, keep planning"), then press `Ctrl+A`, then `m`.
 
 ## Config
 
@@ -116,11 +166,18 @@ env = {}
 mcp_config = '{"mcpServers":{"{app}":{"type":"http","url":"{mcp_url}"}}}'
 mcp_args = ["--mcp-config", "{mcp_config_file}"]
 mcp_env = {}
+plan_args = ["--permission-mode", "plan"]  # extra args for a planner session
+hook_settings = '...'        # JSON settings with the plan hook (see the default config)
+hook_args = ["--settings", "{hook_settings_file}"]
 submit = "\\r"               # the bytes that submit a prompt
 idle_ms = 0                  # 0 = use the global value
 ```
 
-Placeholders: `{app}`, `{session_id}`, `{mcp_url}` and `{mcp_config_file}`. `agent-swarm` writes the expanded `mcp_config` to `{mcp_config_file}` before it starts the session.
+Placeholders: `{app}`, `{session_id}`, `{mcp_url}`, `{mcp_config_file}`, `{hook_settings_file}` and `{exe}` (the path of `agent-swarm`, with `/` as the separator). `agent-swarm` writes the expanded `mcp_config` to `{mcp_config_file}` and the expanded `hook_settings` to `{hook_settings_file}` before it starts the session.
+
+The plan hook is a `PreToolUse` hook on `ExitPlanMode` that runs `"{exe}" --name {app} hook plan`. That command sends the plan to `agent-swarm` and prints the decision of the user. Any CLI with a similar hook can use it.
+
+**Note:** The first run writes the default config. An older config file does not get the new fields `plan_args`, `hook_settings` and `hook_args`. Copy them from the default config: rename your file, start `agent-swarm` once (it writes a new default config), then merge the two files.
 
 To add a provider, add a `[[provider]]` block. No code change is necessary. If you do not know how a CLI loads MCP servers, set `mcp_config = ""`. The keybind routing still works.
 

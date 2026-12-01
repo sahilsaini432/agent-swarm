@@ -40,6 +40,17 @@ pub struct Provider {
     /// If 0, the global value applies.
     #[serde(default)]
     pub idle_ms: u64,
+    /// Extra args for a planner session. They start the native plan mode of
+    /// the CLI, for example `["--permission-mode", "plan"]` for Claude Code.
+    #[serde(default)]
+    pub plan_args: Vec<String>,
+    /// The JSON settings that give hooks to the program, for example the
+    /// plan hook. If it is empty, the session gets no hook settings.
+    #[serde(default)]
+    pub hook_settings: String,
+    /// Extra args that give the hook settings file to the program.
+    #[serde(default)]
+    pub hook_args: Vec<String>,
 }
 
 fn default_color() -> String {
@@ -56,14 +67,26 @@ pub struct Vars<'a> {
     pub session_id: &'a str,
     pub mcp_url: &'a str,
     pub mcp_config_file: &'a str,
+    pub hook_settings_file: &'a str,
+    /// The path of this program, with `/` as the separator.
+    pub exe: &'a str,
 }
 
-/// Replaces `{app}`, `{session_id}`, `{mcp_url}` and `{mcp_config_file}`.
+/// Replaces `{app}`, `{session_id}`, `{mcp_url}`, `{mcp_config_file}`,
+/// `{hook_settings_file}` and `{exe}`.
 pub fn expand(s: &str, v: &Vars) -> String {
     s.replace("{app}", v.app)
         .replace("{session_id}", v.session_id)
         .replace("{mcp_url}", v.mcp_url)
         .replace("{mcp_config_file}", v.mcp_config_file)
+        .replace("{hook_settings_file}", v.hook_settings_file)
+        .replace("{exe}", v.exe)
+}
+
+/// Returns the path of this program with `/` as the separator. The path goes
+/// into JSON and shell commands, where a `\` is an escape character.
+pub fn exe_path() -> String {
+    std::env::current_exe().map(|p| p.display().to_string().replace('\\', "/")).unwrap_or_default()
 }
 
 /// Converts the escapes in `submit` to bytes.
@@ -109,6 +132,10 @@ impl Provider {
     pub fn has_mcp(&self) -> bool {
         !self.mcp_config.trim().is_empty()
     }
+
+    pub fn has_hooks(&self) -> bool {
+        !self.hook_settings.trim().is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -117,9 +144,16 @@ mod tests {
 
     #[test]
     fn expand_replaces_all_placeholders() {
-        let v = Vars { app: "crew", session_id: "s1", mcp_url: "http://x/mcp", mcp_config_file: "C:\\t\\m.json" };
-        let out = expand("{app}|{session_id}|{mcp_url}|@{mcp_config_file}", &v);
-        assert_eq!(out, "crew|s1|http://x/mcp|@C:\\t\\m.json");
+        let v = Vars {
+            app: "crew",
+            session_id: "s1",
+            mcp_url: "http://x/mcp",
+            mcp_config_file: "C:\\t\\m.json",
+            hook_settings_file: "h.json",
+            exe: "C:/bin/crew.exe",
+        };
+        let out = expand("{app}|{session_id}|{mcp_url}|@{mcp_config_file}|{hook_settings_file}|{exe}", &v);
+        assert_eq!(out, "crew|s1|http://x/mcp|@C:\\t\\m.json|h.json|C:/bin/crew.exe");
     }
 
     #[test]
