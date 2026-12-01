@@ -62,6 +62,8 @@ pub struct Session {
     pub parser: Arc<Mutex<SessionParser>>,
     /// Prompts that wait until the session is idle.
     pub queue: VecDeque<String>,
+    /// A name that the user set. It replaces the heading of the agent.
+    pub custom_name: Option<String>,
     writer: SharedWriter,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -156,6 +158,7 @@ impl Session {
             cwd: o.cwd,
             parser,
             queue: VecDeque::new(),
+            custom_name: None,
             writer,
             master: pair.master,
             child,
@@ -241,10 +244,14 @@ impl Session {
         self.provider.display_name().to_string()
     }
 
-    /// Returns the heading that the agent put in the window title.
-    /// Returns `None` if there is no title, or if the title is only the
-    /// name of the program (for example "opencode").
+    /// Returns the name that the user set, or the heading that the agent put
+    /// in the window title.
+    /// Returns `None` if there is no custom name and no title, or if the title
+    /// is only the name of the program (for example "opencode").
     pub fn heading(&self) -> Option<String> {
+        if let Some(name) = &self.custom_name {
+            return Some(name.clone());
+        }
         let title = self.parser.lock().ok()?.callbacks().title.clone();
         let p = &self.provider;
         let generic = [p.name.as_str(), p.label.as_str(), p.command.as_str()];

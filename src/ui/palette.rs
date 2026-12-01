@@ -77,6 +77,7 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ("1-9", "Select a session"),
         ("j / k", "Next / previous session"),
         ("s", "Send a prompt to a different session"),
+        ("r", "Rename this session"),
         ("h", "Handoff: move this session to a different provider"),
         ("u", "Cancel the handoff of this session"),
         ("x", "Close this session"),

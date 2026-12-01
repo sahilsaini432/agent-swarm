@@ -30,6 +30,7 @@ pub enum PaletteKind {
     NewSession,
     SendTarget,
     SendText { target_id: String },
+    Rename { target_id: String },
     Handoff,
 }
 
@@ -44,7 +45,12 @@ pub struct Palette {
 
 impl Palette {
     pub fn is_text(&self) -> bool {
-        matches!(self.kind, PaletteKind::SendText { .. })
+        matches!(self.kind, PaletteKind::SendText { .. } | PaletteKind::Rename { .. })
+    }
+
+    /// True if the text input can have only one line.
+    pub fn is_single_line(&self) -> bool {
+        matches!(self.kind, PaletteKind::Rename { .. })
     }
 }
 
@@ -126,6 +132,17 @@ impl App {
             items,
             selected: 0,
             text: String::new(),
+        });
+    }
+
+    fn open_rename(&mut self, m: &Manager) {
+        let Some(s) = m.current() else { return };
+        self.mode = Mode::Palette(Palette {
+            kind: PaletteKind::Rename { target_id: s.id.clone() },
+            title: format!(" Rename session {} (Enter = save, empty = reset) ", m.selected + 1),
+            items: Vec::new(),
+            selected: 0,
+            text: s.custom_name.clone().unwrap_or_default(),
         });
     }
 
@@ -338,6 +355,7 @@ impl App {
 
     fn on_paste(&mut self, text: &str, m: &mut Manager) {
         match &mut self.mode {
+            Mode::Palette(p) if p.is_single_line() => p.text.push_str(&text.replace(['\r', '\n'], " ")),
             Mode::Palette(p) if p.is_text() => p.text.push_str(text),
             Mode::Normal => {
                 if let Some(s) = m.current() {
@@ -400,6 +418,7 @@ impl App {
             'j' if n > 0 => m.select((m.selected + 1) % n),
             'k' | 'p' if n > 0 => m.select((m.selected + n - 1) % n),
             's' => self.open_send(m),
+            'r' if n > 0 => self.open_rename(m),
             'h' => self.open_handoff(m),
             'u' => {
                 let sel = m.selected;
@@ -420,10 +439,10 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Up if !p.items.is_empty() => p.selected = (p.selected + p.items.len() - 1) % p.items.len(),
             KeyCode::Down if !p.items.is_empty() => p.selected = (p.selected + 1) % p.items.len(),
-            KeyCode::Enter if p.is_text() && k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+            KeyCode::Enter if p.is_text() && !p.is_single_line() && k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
                 p.text.push('\n')
             }
-            KeyCode::Char('j') if p.is_text() && k.modifiers.contains(KeyModifiers::CONTROL) => p.text.push('\n'),
+            KeyCode::Char('j') if p.is_text() && !p.is_single_line() && k.modifiers.contains(KeyModifiers::CONTROL) => p.text.push('\n'),
             KeyCode::Enter => {
                 self.choose(p, m);
                 return;
@@ -469,6 +488,16 @@ impl App {
                         m.notify(format!("Prompt queued for session {}.", i + 1));
                     }
                     None => m.notify("The target session does not exist now."),
+                }
+            }
+            PaletteKind::Rename { target_id } => {
+                let name = p.text.trim().to_string();
+                match m.index_of(&target_id) {
+                    Some(i) => {
+                        m.sessions[i].custom_name = if name.is_empty() { None } else { Some(name) };
+                        m.notify(format!("Session {} renamed.", i + 1));
+                    }
+                    None => m.notify("The session does not exist now."),
                 }
             }
             PaletteKind::Handoff => {
