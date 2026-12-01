@@ -2,3 +2,17 @@
 .agent-swarm/
 .agents/
 CLAUDE.md
+
+# Local Claude Code settings
+.claude/
+
+# Handoff, worker and plan folders. The name follows the --name option.
+/.*/
+!/.git/
+!/.github/
+
+# Logs, environment files and editor folders
+*.log
+.env*
+.vscode/
+.idea/
