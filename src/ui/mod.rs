@@ -2,6 +2,7 @@
 
 mod palette;
 mod pane;
+mod prompt;
 mod sidebar;
 mod status;
 
@@ -47,9 +48,11 @@ pub fn draw(f: &mut Frame, app: &mut App, m: &mut Manager) {
     app.pane = pane;
     m.resize_all(pane.height, pane.width);
     sidebar::draw(f, side, app, m);
-    pane::draw(f, pane, m, app.selection);
+    let inline = matches!(app.mode, crate::app::Mode::Rename { .. } | crate::app::Mode::Prompt(_));
+    pane::draw(f, pane, m, app.selection, inline);
     status::draw(f, status, app, m);
     palette::draw_overlay(f, pane, app, m);
+    prompt::draw(f, pane, app);
 }
 
 pub fn parse_color(s: &str) -> Color {
@@ -61,4 +64,32 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width);
     let h = height.min(area.height);
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+/// Returns the spans of an input field: the text, with the cell at column
+/// `col` reversed as the cursor. At the end of the text the cursor is a space.
+pub fn field_spans(text: &str, col: usize, style: ratatui::style::Style) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::style::Modifier;
+    use ratatui::text::Span;
+    use unicode_width::UnicodeWidthChar;
+    let (mut before, mut cursor, mut after) = (String::new(), String::new(), String::new());
+    let mut used = 0;
+    for c in text.chars() {
+        if used < col {
+            before.push(c);
+        } else if cursor.is_empty() {
+            cursor.push(c);
+        } else {
+            after.push(c);
+        }
+        used += c.width().unwrap_or(0);
+    }
+    if cursor.is_empty() {
+        cursor.push(' ');
+    }
+    vec![
+        Span::styled(before, style),
+        Span::styled(cursor, style.add_modifier(Modifier::REVERSED)),
+        Span::styled(after, style),
+    ]
 }

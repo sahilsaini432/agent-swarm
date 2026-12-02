@@ -10,15 +10,24 @@ use ratatui::layout::{Position, Rect};
 use crate::input;
 use crate::manager::{Manager, Shared};
 use crate::plan::PlanState;
+use crate::textinput::TextInput;
 use crate::ui;
 
 pub enum Mode {
     Normal,
     /// The prefix key was pressed. The next key is a command.
     Prefix,
+    /// Popup lists: new session, worker provider, planner provider, plan review.
     Palette(Palette),
+    /// A question in the status bar.
     Confirm(Confirm),
     Help,
+    /// The user edits the name of a session in the sidebar.
+    Rename { target_id: String, input: TextInput },
+    /// The user types a prompt or a task in the input bar of the pane.
+    Prompt(Prompt),
+    /// The user picks a target. A highlight moves over the sidebar entries.
+    Pick(Pick),
 }
 
 pub enum Confirm {
@@ -29,14 +38,8 @@ pub enum Confirm {
 #[derive(Clone)]
 pub enum PaletteKind {
     NewSession,
-    SendTarget,
-    SendText { target_id: String },
-    Rename { target_id: String },
-    Handoff,
     WorkerProvider,
-    WorkerTask { provider: String },
     PlanProvider,
-    PlanTask { provider: String },
     /// The user examines the plan of the planner `source_id` and selects
     /// where it goes.
     PlanReview { source_id: String },
@@ -48,24 +51,34 @@ pub struct Palette {
     /// (key, label). The key is a provider name or a session id.
     pub items: Vec<(String, String)>,
     pub selected: usize,
-    pub text: String,
 }
 
-impl Palette {
-    pub fn is_text(&self) -> bool {
-        matches!(
-            self.kind,
-            PaletteKind::SendText { .. }
-                | PaletteKind::Rename { .. }
-                | PaletteKind::WorkerTask { .. }
-                | PaletteKind::PlanTask { .. }
-        )
-    }
+#[derive(Clone)]
+pub enum PromptKind {
+    Send { target_id: String },
+    WorkerTask { provider: String },
+    PlanTask { provider: String },
+}
 
-    /// True if the text input can have only one line.
-    pub fn is_single_line(&self) -> bool {
-        matches!(self.kind, PaletteKind::Rename { .. })
-    }
+pub struct Prompt {
+    pub kind: PromptKind,
+    /// The name of the target or the provider, for the title of the bar.
+    pub label: String,
+    pub input: TextInput,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    Send,
+    Handoff,
+}
+
+pub struct Pick {
+    pub kind: PickKind,
+    pub source_id: String,
+    /// Keys in sidebar order: `session:<id>` or a provider name.
+    pub items: Vec<String>,
+    pub selected: usize,
 }
 
 pub struct App {
@@ -75,6 +88,8 @@ pub struct App {
     /// Screen areas of the sidebar entries, for mouse clicks.
     pub sidebar_hits: Vec<(Rect, usize)>,
     pub plus_hit: Option<Rect>,
+    /// Screen areas of the pick targets in the sidebar: (area, index in `Pick.items`).
+    pub pick_hits: Vec<(Rect, usize)>,
     /// True: the sidebar shows the folder and heading of each session.
     /// False: the sidebar shows only icons.
     pub sidebar_wide: bool,
@@ -111,6 +126,7 @@ impl App {
             prefix,
             sidebar_hits: Vec::new(),
             plus_hit: None,
+            pick_hits: Vec::new(),
             sidebar_wide: true,
             sidebar_cols: ui::SIDEBAR_WIDE,
             side: Rect::default(),
@@ -140,42 +156,36 @@ impl App {
             title: " New session: select a provider ".into(),
             items,
             selected: 0,
-            text: String::new(),
         });
     }
 
     fn open_send(&mut self, m: &mut Manager) {
-        let cur = m.current().map(|s| s.id.clone());
-        let items: Vec<(String, String)> = m
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| Some(&s.id) != cur.as_ref())
-            .map(|(i, s)| (s.id.clone(), format!("{}  {}  {} · {}  [{}]", i + 1, s.provider.icon_text(), s.name(), s.heading_or_label(), s.status().as_str())))
+        let Some(cur) = m.current() else {
+            m.notify("Send: there is no session. Press the prefix key, then `n`.");
+            return;
+        };
+        let source_id = cur.id.clone();
+        let items: Vec<String> = m
+            .tree()
+            .into_iter()
+            .map(|(i, _)| &m.sessions[i])
+            .filter(|s| s.id != source_id)
+            .map(|s| format!("session:{}", s.id))
             .collect();
         if items.is_empty() {
             m.notify("Send: there is no other session. Press the prefix key, then `n`.");
             self.mode = Mode::Normal;
             return;
         }
-        self.mode = Mode::Palette(Palette {
-            kind: PaletteKind::SendTarget,
-            title: " Send a prompt to: ".into(),
-            items,
-            selected: 0,
-            text: String::new(),
-        });
+        self.mode = Mode::Pick(Pick { kind: PickKind::Send, source_id, items, selected: 0 });
     }
 
     fn open_rename(&mut self, m: &Manager) {
         let Some(s) = m.current() else { return };
-        self.mode = Mode::Palette(Palette {
-            kind: PaletteKind::Rename { target_id: s.id.clone() },
-            title: format!(" Rename session {} (Enter = save, empty = reset) ", m.selected + 1),
-            items: Vec::new(),
-            selected: 0,
-            text: s.custom_name.clone().unwrap_or_default(),
-        });
+        self.mode = Mode::Rename {
+            target_id: s.id.clone(),
+            input: TextInput::new(s.custom_name.as_deref().unwrap_or(""), true),
+        };
     }
 
     fn open_handoff(&mut self, m: &mut Manager) {
@@ -184,34 +194,21 @@ impl App {
             return;
         };
         let cur_name = cur.provider.name.clone();
-        let cur_id = cur.id.clone();
-        // Open sessions come first. Their key starts with "session:".
-        let mut items: Vec<(String, String)> = m
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.id != cur_id)
-            .map(|(i, s)| {
-                (
-                    format!("session:{}", s.id),
-                    format!("{}  {}  {} (open)", i + 1, s.provider.icon_text(), s.name()),
-                )
-            })
+        let source_id = cur.id.clone();
+        // Open sessions come first, in sidebar order. Their key starts with "session:".
+        let mut items: Vec<String> = m
+            .tree()
+            .into_iter()
+            .map(|(i, _)| &m.sessions[i])
+            .filter(|s| s.id != source_id)
+            .map(|s| format!("session:{}", s.id))
             .collect();
-        items.extend(
-            m.config
-                .providers
-                .iter()
-                .filter(|p| p.name != cur_name)
-                .map(|p| (p.name.clone(), format!("{}  {} (new session)", p.icon_text(), p.display_name()))),
-        );
-        self.mode = Mode::Palette(Palette {
-            kind: PaletteKind::Handoff,
-            title: " Handoff: move this session to ".into(),
-            items,
-            selected: 0,
-            text: String::new(),
-        });
+        items.extend(m.config.providers.iter().filter(|p| p.name != cur_name).map(|p| p.name.clone()));
+        if items.is_empty() {
+            m.notify("Handoff: there is no target.");
+            return;
+        }
+        self.mode = Mode::Pick(Pick { kind: PickKind::Handoff, source_id, items, selected: 0 });
     }
 
     /// Opens the provider list for a new worker of the current session. The
@@ -233,7 +230,6 @@ impl App {
             title: format!(" Worker for session {}: select a provider ", m.selected + 1),
             items,
             selected: 0,
-            text: String::new(),
         });
     }
 
@@ -255,7 +251,6 @@ impl App {
             title: " Plan: select the provider of the planner ".into(),
             items,
             selected: 0,
-            text: String::new(),
         });
     }
 
@@ -292,7 +287,6 @@ impl App {
             title: format!(" Plan of session {num} ({file}): send it to "),
             items,
             selected: 0,
-            text: String::new(),
         });
     }
 
@@ -328,7 +322,7 @@ impl App {
             while end < events.len() && plain_char(&events[end]).is_some() {
                 end += 1;
             }
-            if matches!(self.mode, Mode::Normal) && end - i >= PASTE_RUN_MIN {
+            if matches!(self.mode, Mode::Normal | Mode::Rename { .. } | Mode::Prompt(_)) && end - i >= PASTE_RUN_MIN {
                 let text: String = events[i..end].iter().filter_map(plain_char).collect();
                 let mut m = shared.lock().unwrap();
                 self.selection = None;
@@ -362,6 +356,17 @@ impl App {
         }
         let pos = Position::new(me.column, me.row);
         if self.on_resize_mouse(me, pos) {
+            return;
+        }
+        if matches!(self.mode, Mode::Pick(_)) {
+            // In a pick, only a click on a target counts. This keeps the selected session.
+            if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+                && let Some(&(_, idx)) = self.pick_hits.iter().find(|(r, _)| r.contains(pos))
+                && let Mode::Pick(mut p) = std::mem::replace(&mut self.mode, Mode::Normal)
+            {
+                p.selected = idx;
+                self.choose_pick(p, m);
+            }
             return;
         }
         let in_pane = matches!(self.mode, Mode::Normal) && self.pane.contains(pos);
@@ -575,8 +580,8 @@ impl App {
 
     fn on_paste(&mut self, text: &str, m: &mut Manager) {
         match &mut self.mode {
-            Mode::Palette(p) if p.is_single_line() => p.text.push_str(&text.replace(['\r', '\n'], " ")),
-            Mode::Palette(p) if p.is_text() => p.text.push_str(text),
+            Mode::Rename { input, .. } => input.insert_str(text),
+            Mode::Prompt(p) => p.input.insert_str(text),
             Mode::Normal => {
                 if let Some(s) = m.current() {
                     let bracketed = s.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
@@ -634,6 +639,125 @@ impl App {
                 }
             }
             Mode::Palette(p) => self.on_palette_key(k, p, m),
+            Mode::Rename { target_id, mut input } => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+                    self.submit_rename(&target_id, &input, m)
+                }
+                _ => {
+                    input.handle_key(&k);
+                    self.mode = Mode::Rename { target_id, input };
+                }
+            },
+            Mode::Prompt(mut p) => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+                    self.submit_prompt(p, m)
+                }
+                _ => {
+                    p.input.handle_key(&k);
+                    self.mode = Mode::Prompt(p);
+                }
+            },
+            Mode::Pick(p) => self.on_pick_key(k, p, m),
+        }
+    }
+
+    fn on_pick_key(&mut self, k: KeyEvent, mut p: Pick, m: &mut Manager) {
+        let n = p.items.len();
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Up | KeyCode::Char('k') if n > 0 => p.selected = (p.selected + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => p.selected = (p.selected + 1) % n,
+            KeyCode::Char(c @ '1'..='9') => {
+                // The number is the number of the session in the sidebar.
+                if let Some(s) = m.sessions.get(c as usize - '1' as usize)
+                    && let Some(pos) = p.items.iter().position(|k| k.strip_prefix("session:") == Some(s.id.as_str()))
+                {
+                    p.selected = pos;
+                    self.choose_pick(p, m);
+                    return;
+                }
+            }
+            KeyCode::Enter => {
+                self.choose_pick(p, m);
+                return;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Pick(p);
+    }
+
+    /// Acts on the picked target of a `Pick`.
+    fn choose_pick(&mut self, p: Pick, m: &mut Manager) {
+        let Some(key) = p.items.get(p.selected).cloned() else { return };
+        match p.kind {
+            PickKind::Send => {
+                let Some(id) = key.strip_prefix("session:") else { return };
+                let Some(i) = m.index_of(id) else {
+                    m.notify("The target session does not exist now.");
+                    return;
+                };
+                let label = format!("{} {}  {}", i + 1, m.sessions[i].provider.icon_text(), m.sessions[i].name());
+                self.mode = Mode::Prompt(Prompt {
+                    kind: PromptKind::Send { target_id: id.to_string() },
+                    label,
+                    input: TextInput::new("", false),
+                });
+            }
+            PickKind::Handoff => {
+                let Some(sel) = m.index_of(&p.source_id) else {
+                    m.notify("The session does not exist now.");
+                    return;
+                };
+                let res = match key.strip_prefix("session:") {
+                    Some(id) => m.start_handoff_to_session(sel, id),
+                    None => m.start_handoff(sel, &key),
+                };
+                if let Err(e) = res {
+                    m.notify(format!("Handoff: {e:#}"));
+                }
+            }
+        }
+    }
+
+    fn submit_rename(&mut self, target_id: &str, input: &TextInput, m: &mut Manager) {
+        let name = input.text.trim().to_string();
+        match m.index_of(target_id) {
+            Some(i) => {
+                m.sessions[i].custom_name = if name.is_empty() { None } else { Some(name) };
+                m.notify(format!("Session {} renamed.", i + 1));
+            }
+            None => m.notify("The session does not exist now."),
+        }
+    }
+
+    fn submit_prompt(&mut self, p: Prompt, m: &mut Manager) {
+        match p.kind {
+            PromptKind::Send { target_id } => {
+                let text = p.input.text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                match m.index_of(&target_id) {
+                    Some(i) => {
+                        m.enqueue(i, text);
+                        m.notify(format!("Prompt queued for session {}.", i + 1));
+                    }
+                    None => m.notify("The target session does not exist now."),
+                }
+            }
+            PromptKind::WorkerTask { provider } => {
+                let sel = m.selected;
+                if let Err(e) = m.start_worker(sel, &provider, p.input.text, true) {
+                    m.notify(format!("Worker: {e:#}"));
+                }
+            }
+            PromptKind::PlanTask { provider } => {
+                if let Err(e) = m.start_planner(&provider, p.input.text, true) {
+                    m.notify(format!("Plan: {e:#}"));
+                }
+            }
         }
     }
 
@@ -696,18 +820,10 @@ impl App {
             }
             KeyCode::Up if !p.items.is_empty() => p.selected = (p.selected + p.items.len() - 1) % p.items.len(),
             KeyCode::Down if !p.items.is_empty() => p.selected = (p.selected + 1) % p.items.len(),
-            KeyCode::Enter if p.is_text() && !p.is_single_line() && k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
-                p.text.push('\n')
-            }
-            KeyCode::Char('j') if p.is_text() && !p.is_single_line() && k.modifiers.contains(KeyModifiers::CONTROL) => p.text.push('\n'),
             KeyCode::Enter => {
                 self.choose(p, m);
                 return;
             }
-            KeyCode::Backspace if p.is_text() => {
-                p.text.pop();
-            }
-            KeyCode::Char(c) if p.is_text() && !k.modifiers.contains(KeyModifiers::CONTROL) => p.text.push(c),
             _ => {}
         }
         self.mode = Mode::Palette(p);
@@ -722,86 +838,24 @@ impl App {
                         m.notify(format!("Cannot start `{name}`: {e:#}"));
                     }
             }
-            PaletteKind::SendTarget => {
-                if let Some(id) = key {
-                    let label = p.items[p.selected].1.clone();
-                    self.mode = Mode::Palette(Palette {
-                        kind: PaletteKind::SendText { target_id: id },
-                        title: format!(" Prompt for {label} (Enter = send, Alt+Enter = new line) "),
-                        items: Vec::new(),
-                        selected: 0,
-                        text: String::new(),
-                    });
-                }
-            }
-            PaletteKind::SendText { target_id } => {
-                let text = p.text.trim().to_string();
-                if text.is_empty() {
-                    return;
-                }
-                match m.index_of(&target_id) {
-                    Some(i) => {
-                        m.enqueue(i, text);
-                        m.notify(format!("Prompt queued for session {}.", i + 1));
-                    }
-                    None => m.notify("The target session does not exist now."),
-                }
-            }
-            PaletteKind::Rename { target_id } => {
-                let name = p.text.trim().to_string();
-                match m.index_of(&target_id) {
-                    Some(i) => {
-                        m.sessions[i].custom_name = if name.is_empty() { None } else { Some(name) };
-                        m.notify(format!("Session {} renamed.", i + 1));
-                    }
-                    None => m.notify("The session does not exist now."),
-                }
-            }
-            PaletteKind::Handoff => {
-                if let Some(name) = key {
-                    let sel = m.selected;
-                    let res = match name.strip_prefix("session:") {
-                        Some(id) => m.start_handoff_to_session(sel, id),
-                        None => m.start_handoff(sel, &name),
-                    };
-                    if let Err(e) = res {
-                        m.notify(format!("Handoff: {e:#}"));
-                    }
-                }
-            }
             PaletteKind::WorkerProvider => {
                 if let Some(provider) = key {
                     let label = p.items[p.selected].1.clone();
-                    self.mode = Mode::Palette(Palette {
-                        kind: PaletteKind::WorkerTask { provider },
-                        title: format!(" Task for the {label} worker (Enter = start, Alt+Enter = new line) "),
-                        items: Vec::new(),
-                        selected: 0,
-                        text: String::new(),
+                    self.mode = Mode::Prompt(Prompt {
+                        kind: PromptKind::WorkerTask { provider },
+                        label,
+                        input: TextInput::new("", false),
                     });
-                }
-            }
-            PaletteKind::WorkerTask { provider } => {
-                let sel = m.selected;
-                if let Err(e) = m.start_worker(sel, &provider, p.text, true) {
-                    m.notify(format!("Worker: {e:#}"));
                 }
             }
             PaletteKind::PlanProvider => {
                 if let Some(provider) = key {
                     let label = p.items[p.selected].1.clone();
-                    self.mode = Mode::Palette(Palette {
-                        kind: PaletteKind::PlanTask { provider },
-                        title: format!(" Task for the {label} planner (Enter = start, Alt+Enter = new line) "),
-                        items: Vec::new(),
-                        selected: 0,
-                        text: String::new(),
+                    self.mode = Mode::Prompt(Prompt {
+                        kind: PromptKind::PlanTask { provider },
+                        label,
+                        input: TextInput::new("", false),
                     });
-                }
-            }
-            PaletteKind::PlanTask { provider } => {
-                if let Err(e) = m.start_planner(&provider, p.text, true) {
-                    m.notify(format!("Plan: {e:#}"));
                 }
             }
             PaletteKind::PlanReview { source_id } => match key.as_deref() {

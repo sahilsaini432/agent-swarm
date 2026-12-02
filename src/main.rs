@@ -11,6 +11,7 @@ mod mcp;
 mod plan;
 mod provider;
 mod session;
+mod textinput;
 mod ui;
 mod worker;
 

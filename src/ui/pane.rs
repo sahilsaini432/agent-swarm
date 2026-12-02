@@ -11,7 +11,8 @@ use super::centered;
 use crate::app::Selection;
 use crate::manager::Manager;
 
-pub fn draw(f: &mut Frame, area: Rect, m: &Manager, selection: Option<Selection>) {
+/// If `hide_cursor` is true, the agent cursor is not shown. An inline input has its own cursor.
+pub fn draw(f: &mut Frame, area: Rect, m: &Manager, selection: Option<Selection>, hide_cursor: bool) {
     let Some(s) = m.current() else {
         let prefix = m.config.prefix.clone();
         let text = vec![
@@ -28,7 +29,7 @@ pub fn draw(f: &mut Frame, area: Rect, m: &Manager, selection: Option<Selection>
     let Ok(parser) = s.parser.lock() else { return };
     let screen = parser.screen();
     let mut cursor = Cursor::default();
-    if screen.hide_cursor() {
+    if screen.hide_cursor() || hide_cursor {
         cursor.hide();
     }
     f.render_widget(PseudoTerminal::new(screen).cursor(cursor), area);
