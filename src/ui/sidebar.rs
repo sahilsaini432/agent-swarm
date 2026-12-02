@@ -13,8 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use super::parse_color;
-use crate::app::App;
+use super::{field_spans, parse_color};
+use crate::app::{App, Mode, PickKind};
 use crate::manager::Manager;
 use crate::plan::PlanState;
 use crate::session::{Session, Status};
@@ -36,6 +36,16 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager) {
 
     let wide = app.sidebar_wide;
     app.sidebar_hits.clear();
+    app.pick_hits.clear();
+    // Copy the input state first. The loop changes the hit lists of `app`.
+    let rename = match &app.mode {
+        Mode::Rename { target_id, input } => Some((target_id.clone(), input.clone())),
+        _ => None,
+    };
+    let pick = match &app.mode {
+        Mode::Pick(p) => Some((p.kind, p.source_id.clone(), p.items.clone(), p.selected)),
+        _ => None,
+    };
     let mut lines: Vec<Line> = Vec::new();
     let mut y = inner.y;
     for (i, depth) in m.tree() {
@@ -49,7 +59,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager) {
         if selected {
             icon_style = icon_style.add_modifier(Modifier::REVERSED);
         }
-        let marker = if selected { Span::styled("▌", Style::default().fg(color)) } else { Span::raw(" ") };
+        // In a pick, the target has an index in the item list.
+        let pick_pos = pick
+            .as_ref()
+            .and_then(|(_, _, items, _)| items.iter().position(|k| k.strip_prefix("session:") == Some(s.id.as_str())));
+        let picked = pick.as_ref().zip(pick_pos).is_some_and(|((_, _, _, sel), pos)| *sel == pos);
+        let is_source = pick.as_ref().is_some_and(|(_, src, _, _)| *src == s.id);
+        let marker = if picked {
+            Span::styled("›", Style::default().fg(Color::Black).add_modifier(Modifier::BOLD))
+        } else if selected {
+            Span::styled("▌", Style::default().fg(color))
+        } else {
+            Span::raw(" ")
+        };
+        let first_line = lines.len();
         let num = Span::styled(format!("{}", (i + 1) % 10), Style::default().fg(Color::DarkGray));
         let icon = Span::styled(format!("{:<2}", s.provider.icon_text()), icon_style);
         let status = status_spans(s, m);
@@ -68,7 +91,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager) {
             let mut folder_style = Style::default().add_modifier(Modifier::BOLD);
             folder_style = folder_style.fg(if selected { Color::White } else { Color::Gray });
             row.push(Span::raw(" "));
-            row.push(Span::styled(truncate(&s.name(), room), folder_style));
+            match &rename {
+                Some((id, input)) if *id == s.id => {
+                    // The name field: the input text with the cursor, in place of the name.
+                    let (text, col) = input.view(room.saturating_sub(1));
+                    let field = Style::default().fg(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+                    row.extend(field_spans(&text, col, field));
+                }
+                _ => row.push(Span::styled(truncate(&s.name(), room), folder_style)),
+            }
             lines.push(Line::from(row));
 
             // Row 2: the heading of the agent, or the provider name.
@@ -90,14 +121,52 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager) {
             row.extend(status);
             lines.push(Line::from(row));
         }
+        // A pick colors both rows of the target. The source session is dim.
+        if picked {
+            for l in &mut lines[first_line..] {
+                l.style = Style::default().bg(Color::Cyan).fg(Color::Black);
+            }
+        } else if is_source {
+            for l in &mut lines[first_line..] {
+                l.style = Style::default().add_modifier(Modifier::DIM);
+            }
+        }
         lines.push(Line::raw(""));
 
+        if let Some(pos) = pick_pos {
+            app.pick_hits.push((Rect::new(inner.x, y, inner.width, ENTRY_ROWS - 1), pos));
+        }
         app.sidebar_hits.push((Rect::new(inner.x, y, inner.width, ENTRY_ROWS - 1), i));
         y += ENTRY_ROWS;
     }
 
     app.plus_hit = None;
-    if y < inner.bottom() {
+    if let Some((PickKind::Handoff, _, items, sel)) = &pick {
+        // The providers for a new session replace the "+ new" row.
+        for (pos, key) in items.iter().enumerate() {
+            if key.starts_with("session:") {
+                continue;
+            }
+            if y >= inner.bottom() {
+                break;
+            }
+            let Some(p) = m.config.providers.iter().find(|p| p.name == *key) else { continue };
+            let mark = if pos == *sel { "›" } else { " " };
+            let text = if wide {
+                format!("{mark} + {} {} (new)", p.icon_text(), p.display_name())
+            } else {
+                format!("{mark} + {}", p.icon_text())
+            };
+            let style = if pos == *sel {
+                Style::default().bg(Color::Cyan).fg(Color::Black)
+            } else {
+                Style::default().fg(parse_color(&p.color))
+            };
+            lines.push(Line::styled(truncate(&text, inner.width as usize), style));
+            app.pick_hits.push((Rect::new(inner.x, y, inner.width, 1), pos));
+            y += 1;
+        }
+    } else if y < inner.bottom() {
         let label = if wide { "  + new" } else { "  +" };
         lines.push(Line::styled(label, Style::default().fg(Color::DarkGray)));
         app.plus_hit = Some(Rect::new(inner.x, y, inner.width, 1));

@@ -1,4 +1,4 @@
-//! Popups: the palette, the confirmation box and the help box.
+//! Popups: the provider lists, the plan review and the help box.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -7,14 +7,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::centered;
-use crate::app::{App, Confirm, Mode, Palette};
+use crate::app::{App, Mode, Palette};
 use crate::manager::Manager;
 
 pub fn draw_overlay(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
     match &app.mode {
-        Mode::Palette(p) if p.is_text() => draw_text(f, area, p),
         Mode::Palette(p) => draw_list(f, area, p),
-        Mode::Confirm(c) => draw_confirm(f, area, c, m),
         Mode::Help => draw_help(f, area, m),
         _ => {}
     }
@@ -40,34 +38,6 @@ fn draw_list(f: &mut Frame, area: Rect, p: &Palette) {
         .highlight_symbol("› ");
     let mut state = ListState::default().with_selected(Some(p.selected));
     f.render_stateful_widget(list, rect, &mut state);
-}
-
-fn draw_text(f: &mut Frame, area: Rect, p: &Palette) {
-    let width = 80.min(area.width);
-    let rect = centered(area, width, 10.min(area.height));
-    f.render_widget(Clear, rect);
-    let mut text = p.text.clone();
-    text.push('▏');
-    let para = Paragraph::new(text)
-        .wrap(Wrap { trim: false })
-        .block(frame(&p.title).title_bottom(" Esc = cancel "));
-    f.render_widget(para, rect);
-}
-
-fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, m: &Manager) {
-    let msg = match c {
-        Confirm::Close(i) => {
-            let name = m.sessions.get(*i).map(|s| s.title()).unwrap_or_default();
-            format!("Close session {} ({name})? The agent process stops.", i + 1)
-        }
-        Confirm::Quit => format!("Quit {}? All {} sessions stop.", m.app, m.sessions.len()),
-    };
-    let rect = centered(area, 56, 5);
-    f.render_widget(Clear, rect);
-    let para = Paragraph::new(vec![Line::raw(msg), Line::raw(""), Line::raw("y = yes · other key = no")])
-        .wrap(Wrap { trim: true })
-        .block(frame(" Confirm "));
-    f.render_widget(para, rect);
 }
 
 fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {

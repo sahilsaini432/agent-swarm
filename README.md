@@ -58,18 +58,18 @@ All keys go to the selected agent. To give a command to `agent-swarm`, press the
 | `n` | New session |
 | `1`-`9` | Select a session |
 | `j` / `k` | Next / previous session |
-| `s` | Send a prompt to a different session |
-| `r` | Rename this session. An empty name resets it to the heading of the agent |
-| `h` | Handoff: move this session to a different provider |
+| `s` | Send a prompt to a different session. A highlight moves over the sidebar (`↑↓`, `j`/`k`, `1`-`9`, `Enter` or a click). Then an input bar opens at the bottom of the pane |
+| `r` | Rename this session. You edit the name in the sidebar row (in the status bar if the sidebar is compact). An empty name resets it to the heading of the agent |
+| `h` | Handoff: move this session to a different provider. A highlight moves over the open sessions and the provider rows in the sidebar |
 | `u` | Cancel the handoff or discard the plan of this session |
 | `w` | Start a worker for one task. This session gets its report |
 | `P` | Plan: start a planner session for a task |
 | `m` | Plan: ask this session for a plan from its conversation |
 | `o` | Plan: examine the plan of this session and send it to an agent |
-| `x` | Close this session |
+| `x` | Close this session. The status bar asks for confirmation: `y` = yes, other key = no |
 | `b` | Show or hide the folder and heading in the sidebar |
 | `<` / `>` | Make the sidebar narrower or wider. You can also drag its right border with the mouse. |
-| `q` | Quit |
+| `q` | Quit. The status bar asks for confirmation |
 | `Ctrl+A` | Send `Ctrl+A` to the agent |
 | `?` | Help |
 
