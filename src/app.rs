@@ -315,12 +315,22 @@ impl App {
     /// key events, and each new line looks like an Enter key. This function
     /// joins a long run of plain key events into one paste. The agent then
     /// gets the full text at once and does not submit a part of it.
+    ///
+    /// The console writes a paste in chunks. The event loop waits up to
+    /// `PASTE_GAP` for the next chunk, so the chunks of one paste arrive in
+    /// one batch.
     pub fn handle_batch(&mut self, events: Vec<Event>, shared: &Shared) {
         let mut i = 0;
         while i < events.len() && !self.quit {
             let mut end = i;
-            while end < events.len() && plain_char(&events[end]).is_some() {
-                end += 1;
+            while end < events.len() {
+                let ev = &events[end];
+                let release = matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release);
+                if release || plain_char(ev).is_some() {
+                    end += 1;
+                } else {
+                    break;
+                }
             }
             if matches!(self.mode, Mode::Normal | Mode::Rename { .. } | Mode::Prompt(_)) && end - i >= PASTE_RUN_MIN {
                 let text: String = events[i..end].iter().filter_map(plain_char).collect();
@@ -1004,11 +1014,20 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
         }
         if event::poll(Duration::from_millis(30))? {
             let mut batch = Vec::new();
+            let start = Instant::now();
             loop {
                 batch.push(event::read()?);
-                if batch.len() >= 8192 || !event::poll(Duration::ZERO)? {
-                    break;
+                if event::poll(Duration::ZERO)? {
+                    continue;
                 }
+                // A paste can arrive in chunks. Wait a short time for the next chunk.
+                if paste_tail(&batch) >= PASTE_RUN_MIN
+                    && start.elapsed() < PASTE_MAX_WAIT
+                    && event::poll(PASTE_GAP)?
+                {
+                    continue;
+                }
+                break;
             }
             app.handle_batch(batch, &shared);
         }
@@ -1033,9 +1052,79 @@ fn plain_char(ev: &Event) -> Option<char> {
 /// A run of this many plain key events in one batch counts as a paste.
 const PASTE_RUN_MIN: usize = 8;
 
+/// Wait between the chunks of a paste that arrives in chunks.
+const PASTE_GAP: Duration = Duration::from_millis(50);
+
+/// Maximum total wait for the chunks of one paste.
+const PASTE_MAX_WAIT: Duration = Duration::from_secs(2);
+
+/// Counts the plain char events at the end of the batch.
+///
+/// The scan goes from the end to the start. It skips key release events
+/// and does not count them. It stops at the first other event.
+fn paste_tail(events: &[Event]) -> usize {
+    let mut count = 0;
+    for ev in events.iter().rev() {
+        if matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            continue;
+        }
+        if plain_char(ev).is_some() {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEventState;
+
+    fn key_char(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    fn key_release(c: char) -> Event {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        })
+    }
+
+    #[test]
+    fn paste_tail_empty_batch() {
+        assert_eq!(paste_tail(&[]), 0);
+    }
+
+    #[test]
+    fn paste_tail_short_run() {
+        let events = (0..5).map(|_| key_char('a')).collect::<Vec<_>>();
+        assert_eq!(paste_tail(&events), 5);
+    }
+
+    #[test]
+    fn paste_tail_run_ends_with_enter() {
+        let mut events = (0..10).map(|_| key_char('a')).collect::<Vec<_>>();
+        events.push(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(paste_tail(&events), 11);
+    }
+
+    #[test]
+    fn paste_tail_skips_release_events() {
+        let events = vec![key_char('a'), key_release('a'), key_char('b')];
+        assert_eq!(paste_tail(&events), 2);
+    }
+
+    #[test]
+    fn paste_tail_stops_at_non_char_key() {
+        let mut events = (0..10).map(|_| key_char('a')).collect::<Vec<_>>();
+        events.push(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(paste_tail(&events), 0);
+    }
 
     #[test]
     fn base64_matches_the_standard() {
