@@ -14,6 +14,7 @@ use crate::plan::PlanState;
 use crate::session::Status;
 use crate::textinput::TextInput;
 use crate::ui;
+use crate::ui::Dir4;
 
 pub enum Mode {
     Normal,
@@ -178,27 +179,6 @@ impl App {
             items,
             selected: 0,
         });
-    }
-
-    fn open_send(&mut self, m: &mut Manager) {
-        let Some(cur) = m.current() else {
-            m.notify("Send: there is no session. Press the prefix key, then `n`.");
-            return;
-        };
-        let source_id = cur.id.clone();
-        let items: Vec<String> = m
-            .tree()
-            .into_iter()
-            .map(|(i, _)| &m.sessions[i])
-            .filter(|s| s.id != source_id)
-            .map(|s| format!("session:{}", s.id))
-            .collect();
-        if items.is_empty() {
-            m.notify("Send: there is no other session. Press the prefix key, then `n`.");
-            self.mode = Mode::Normal;
-            return;
-        }
-        self.mode = Mode::Pick(Pick { kind: PickKind::Send, source_id, items, selected: 0 });
     }
 
     fn open_rename(&mut self, m: &Manager) {
@@ -650,11 +630,14 @@ impl App {
             Mode::Normal => {
                 let n = m.sessions.len();
                 let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-                // Alt+PageUp/PageDown selects the previous or next session without the prefix key.
+                // Alt+Arrows and Alt+PageUp/PageDown select the previous or next session without the prefix key.
                 // Windows Terminal uses Ctrl+Shift+Up/Down to scroll, so Alt+PageUp/PageDown is the primary key.
                 // Ctrl+Shift+Up/Down also works in terminals that send it to the program.
                 let switch_next = match k.code {
                     KeyCode::PageUp | KeyCode::PageDown if k.modifiers == KeyModifiers::ALT => Some(k.code == KeyCode::PageDown),
+                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if k.modifiers == KeyModifiers::ALT => {
+                        Some(matches!(k.code, KeyCode::Right | KeyCode::Down))
+                    }
                     KeyCode::Up | KeyCode::Down if k.modifiers.contains(ctrl_shift) => Some(k.code == KeyCode::Down),
                     _ => None,
                 };
@@ -715,10 +698,25 @@ impl App {
 
     fn on_pick_key(&mut self, k: KeyEvent, mut p: Pick, m: &mut Manager) {
         let n = p.items.len();
+        let dir = match k.code {
+            KeyCode::Left => Some(Dir4::Left),
+            KeyCode::Right => Some(Dir4::Right),
+            KeyCode::Up => Some(Dir4::Up),
+            KeyCode::Down => Some(Dir4::Down),
+            _ => None,
+        };
+        // The arrow keys move in space, with or without Alt.
+        if let Some(d) = dir {
+            if let Some(i) = ui::neighbor(&self.pick_hits, p.selected, d) {
+                p.selected = i;
+            }
+            self.mode = Mode::Pick(p);
+            return;
+        }
         match k.code {
             KeyCode::Esc => return,
-            KeyCode::Up | KeyCode::Char('k') if n > 0 => p.selected = (p.selected + n - 1) % n,
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => p.selected = (p.selected + 1) % n,
+            KeyCode::BackTab | KeyCode::Char('k') if n > 0 => p.selected = (p.selected + n - 1) % n,
+            KeyCode::Tab | KeyCode::Char('j') if n > 0 => p.selected = (p.selected + 1) % n,
             KeyCode::Char(c @ '1'..='9') => {
                 // The number is the number of the session in its tile title.
                 if let Some(s) = m.sessions.get(c as usize - '1' as usize)
@@ -826,7 +824,6 @@ impl App {
             '1'..='9' => m.select(c as usize - '1' as usize),
             'j' if n > 0 => m.select((m.selected + 1) % n),
             'k' | 'p' if n > 0 => m.select((m.selected + n - 1) % n),
-            's' => self.open_send(m),
             'r' if n > 0 => self.open_rename(m),
             'h' => self.open_handoff(m),
             'w' => self.open_worker(m),

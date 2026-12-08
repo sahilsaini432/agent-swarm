@@ -56,7 +56,6 @@ All keys go to the selected agent. To give a command to `agent-swarm`, press the
 | `n` | New session |
 | `1`-`9` | Select a session |
 | `j` / `k` | Next / previous session |
-| `s` | Send a prompt to a different session. A list of the sessions opens, and the tile of the selected target gets a cyan border (`↑↓`, `j`/`k`, `1`-`9`, `Enter`, or a click on a row or a tile). Then an input bar opens at the bottom of the pane |
 | `r` | Rename this session. You edit the name in the status bar. An empty name resets it to the folder of the session |
 | `h` | Handoff: move this session to a different provider. A list of the open sessions and the providers opens |
 | `u` | Cancel the handoff or discard the plan of this session |
@@ -70,7 +69,7 @@ All keys go to the selected agent. To give a command to `agent-swarm`, press the
 | `Ctrl+A` | Send `Ctrl+A` to the agent |
 | `?` | Help |
 
-To select the previous or next session without the prefix key, press `Alt+PageUp` or `Alt+PageDown`. `Ctrl+Shift+Up` and `Ctrl+Shift+Down` also work, but Windows Terminal uses these keys to scroll by default.
+To select the previous or next session without the prefix key, press `Alt+Left` or `Alt+Right`. `Alt+Up`, `Alt+Down`, `Alt+PageUp` and `Alt+PageDown` also work. Left and Up select the previous session. Right and Down select the next session. These keys no longer reach the agent. `Ctrl+Shift+Up` and `Ctrl+Shift+Down` also work, but Windows Terminal uses these keys to scroll by default.
 
 In the prompt box, `Enter` sends the prompt. `Alt+Enter` or `Ctrl+J` adds a new line.
 
@@ -109,8 +108,9 @@ Example prompt for Claude Code: "Use list_sessions. Then send the opencode sessi
 
 ### Handoff
 
-1. Press `Ctrl+A`, then `h`, then select the target provider.
-2. `agent-swarm` asks the current agent for a summary. The summary has these parts: goal, decisions, files, current state, open tasks and next step.
+1. Press `Ctrl+A`, then `h`. A mini-grid shows the tiles as small boxes with the session number and the provider icon. A row of `+ provider` boxes shows below the tiles.
+   Select the target with a click, with `Alt+Arrows` (or the plain arrow keys, which move in space), with `1-9`, or with `j` / `k`. Press `Enter` to start and `Esc` to cancel.
+   The box of the source session is dim. 2. `agent-swarm` asks the current agent for a summary. The summary has these parts: goal, decisions, files, current state, open tasks and next step.
 3. The agent calls `submit_handoff`. If the agent has no MCP, it writes the summary to `.agent-swarm/handoff-<id>.md` in the working folder.
 4. `agent-swarm` starts the new provider in the same folder and sends it the summary.
 5. The new session appears under the old session in the nav bar, indented with a `└` mark. A handoff of a handoff indents one level more.

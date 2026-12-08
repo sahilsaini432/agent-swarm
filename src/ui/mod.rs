@@ -1,12 +1,14 @@
 //! Draws the screen: the session tiles, the status bar and popups.
 
 mod grid;
+mod minimap;
 mod palette;
 mod pane;
 mod prompt;
 mod status;
 
 pub use grid::Tiles;
+pub use minimap::{Dir4, neighbor};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -41,7 +43,7 @@ pub fn draw(f: &mut Frame, app: &mut App, m: &mut Manager) {
         pane::draw(f, pane, m, None, inline);
     } else {
         grid::draw(f, pane, app, m, inline);
-        palette::draw_pick(f, pane, app, m);
+        minimap::draw(f, pane, app, m);
     }
     status::draw(f, status, app, m);
     palette::draw_overlay(f, app.main, app, m);

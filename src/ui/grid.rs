@@ -225,8 +225,7 @@ pub fn resize(area: Rect, app: &App, m: &Manager) -> bool {
 /// its session. Only the focused tile shows the cursor and the selection.
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager, hide_cursor: bool) {
     app.tiles.clear();
-    app.pick_hits.clear();
-    // In a pick, a tile is a target. Its index in the item list is the hit.
+    // In a pick, the tile of the selected target shows as a cyan echo of the mini-grid.
     let pick = match &app.mode {
         Mode::Pick(p) => Some((p.source_id.clone(), p.items.clone(), p.selected)),
         _ => None,
@@ -261,9 +260,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App, m: &Manager, hide_cursor: 
         let inner = block.inner(outer);
         f.render_widget(block, outer);
         app.tiles.push((inner, index));
-        if let Some(pos) = pick_pos {
-            app.pick_hits.push((outer, pos));
-        }
         let sel = if focused { app.selection } else { None };
         let hide = if focused { hide_cursor } else { true };
         pane::draw_screen(f, inner, s, sel, hide);
