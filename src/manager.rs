@@ -185,15 +185,17 @@ impl Manager {
         }
     }
 
-    pub fn resize_all(&mut self, rows: u16, cols: u16) {
-        let (rows, cols) = (rows.max(2), cols.max(10));
-        if self.size == (rows, cols) {
-            return;
-        }
-        self.size = (rows, cols);
-        for s in &self.sessions {
-            s.resize(rows, cols);
-        }
+    /// Sets the size for new sessions. A new session starts with this size.
+    /// The next frame gives it the size of its tile.
+    pub fn set_default_size(&mut self, rows: u16, cols: u16) {
+        self.size = (rows.max(2), cols.max(10));
+    }
+
+    /// Resizes the session at `index`. Small sizes are made larger, because an
+    /// agent cannot draw in fewer than 2 rows or 10 columns. Returns true if
+    /// the size changed.
+    pub fn resize(&self, index: usize, rows: u16, cols: u16) -> bool {
+        self.sessions.get(index).is_some_and(|s| s.resize(rows.max(2), cols.max(10)))
     }
 
     pub fn index_of(&self, id: &str) -> Option<usize> {
@@ -563,7 +565,7 @@ impl Manager {
             None => {
                 self.create(target, cwd)?;
                 let idx = self.sessions.len() - 1;
-                // The executor is a child of the planner in the sidebar.
+                // The executor is a child of the planner.
                 self.sessions[idx].parent = Some(source_id.to_string());
                 idx
             }

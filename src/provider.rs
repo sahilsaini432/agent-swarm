@@ -11,10 +11,10 @@ pub struct Provider {
     /// The text for the UI, for example "Claude Code".
     #[serde(default)]
     pub label: String,
-    /// One or two characters that the sidebar shows.
+    /// One or two characters that the tile title shows.
     #[serde(default)]
     pub icon: String,
-    /// The sidebar color: a ratatui color name or "#rrggbb".
+    /// The color of the icon and the focused tile border: a ratatui color name or "#rrggbb".
     #[serde(default = "default_color")]
     pub color: String,
     /// The program to start.

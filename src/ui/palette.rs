@@ -18,7 +18,7 @@ pub fn draw_overlay(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
     }
 }
 
-fn frame(title: &str) -> Block<'_> {
+pub(super) fn frame(title: &str) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -46,7 +46,6 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ("n", "New session"),
         ("1-9", "Select a session"),
         ("j / k", "Next / previous session"),
-        ("s", "Send a prompt to a different session"),
         ("r", "Rename this session"),
         ("h", "Handoff: move this session to a different provider"),
         ("u", "Cancel the handoff or discard the plan of this session"),
@@ -55,8 +54,7 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ("m", "Plan: ask this session for a plan from its conversation"),
         ("o", "Plan: examine the plan of this session and send it to an agent"),
         ("x", "Close this session"),
-        ("b", "Show or hide the folder and heading in the sidebar"),
-        ("< >", "Make the sidebar narrower or wider (or drag its right border)"),
+        ("z", "Zoom: show only this session, at full size. Press again for all tiles"),
         ("q", "Quit"),
         (p.as_str(), "Send the prefix key to the agent"),
         ("?", "This help"),
@@ -69,8 +67,9 @@ fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
         ]));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::raw("Alt+PageUp / Alt+PageDown (or Ctrl+Shift+Up / Down): previous / next session (no prefix key)."));
-    lines.push(Line::raw("Mouse: click a sidebar entry to select it. Click + for a new session."));
+    lines.push(Line::raw("Alt+Arrows, Alt+PageUp / Alt+PageDown (or Ctrl+Shift+Up / Down): previous / next session (no prefix key)."));
+    lines.push(Line::raw("In a send or handoff pick: Alt+Arrows or a click select the target."));
+    lines.push(Line::raw("Mouse: click a tile to select it. A new session splits the largest tile."));
     lines.push(Line::raw(format!("MCP server: {}/s/<id>/mcp", m.mcp_base)));
     // Wrap long lines. Count the wrapped rows to size the box.
     let width = 100.min(area.width);
