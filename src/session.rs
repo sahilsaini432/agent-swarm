@@ -239,11 +239,20 @@ impl Session {
         self.last_output_ms.store(ms.max(1), Ordering::Relaxed);
     }
 
-    pub fn resize(&self, rows: u16, cols: u16) {
+    /// Resizes the PTY and the screen. If the screen already has this size,
+    /// this function does nothing, so a call on each frame is cheap.
+    /// Returns true if the size changed.
+    pub fn resize(&self, rows: u16, cols: u16) -> bool {
+        if let Ok(p) = self.parser.lock()
+            && p.screen().size() == (rows, cols)
+        {
+            return false;
+        }
         let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         if let Ok(mut p) = self.parser.lock() {
             p.screen_mut().set_size(rows, cols);
         }
+        true
     }
 
     /// Updates the exit state. Call it often.
@@ -287,11 +296,6 @@ impl Session {
             return None;
         }
         Some(title)
-    }
-
-    /// Returns the heading, or the provider name if there is no heading.
-    pub fn heading_or_label(&self) -> String {
-        self.heading().unwrap_or_else(|| self.title())
     }
 
     /// Returns the last part of the working folder. For a drive root, it

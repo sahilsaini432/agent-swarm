@@ -1,5 +1,6 @@
 //! The UI state and the event loop.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -10,6 +11,7 @@ use ratatui::layout::{Position, Rect};
 use crate::input;
 use crate::manager::{Manager, Shared};
 use crate::plan::PlanState;
+use crate::session::Status;
 use crate::textinput::TextInput;
 use crate::ui;
 
@@ -22,11 +24,11 @@ pub enum Mode {
     /// A question in the status bar.
     Confirm(Confirm),
     Help,
-    /// The user edits the name of a session in the sidebar.
+    /// The user edits the name of a session in the status bar.
     Rename { target_id: String, input: TextInput },
     /// The user types a prompt or a task in the input bar of the pane.
     Prompt(Prompt),
-    /// The user picks a target. A highlight moves over the sidebar entries.
+    /// The user picks a target. A highlight moves over the tiles and the pick list.
     Pick(Pick),
 }
 
@@ -76,7 +78,7 @@ pub enum PickKind {
 pub struct Pick {
     pub kind: PickKind,
     pub source_id: String,
-    /// Keys in sidebar order: `session:<id>` or a provider name.
+    /// Keys in session order: `session:<id>` or a provider name.
     pub items: Vec<String>,
     pub selected: usize,
 }
@@ -85,23 +87,10 @@ pub struct App {
     pub mode: Mode,
     pub quit: bool,
     pub prefix: char,
-    /// Screen areas of the sidebar entries, for mouse clicks.
-    pub sidebar_hits: Vec<(Rect, usize)>,
-    pub plus_hit: Option<Rect>,
-    /// Screen areas of the pick targets in the sidebar: (area, index in `Pick.items`).
+    /// Screen areas of the pick targets (tiles and rows of the pick list):
+    /// (area, index in `Pick.items`).
     pub pick_hits: Vec<(Rect, usize)>,
-    /// True: the sidebar shows the folder and heading of each session.
-    /// False: the sidebar shows only icons.
-    pub sidebar_wide: bool,
-    /// The width of the wide sidebar in columns. The user can change it.
-    pub sidebar_cols: u16,
-    /// Screen area of the sidebar. Its right border is the drag handle.
-    pub side: Rect,
-    /// True while the user drags the sidebar border to change the width.
-    resizing: bool,
-    /// True if the pointer is on the sidebar border or the user drags it.
-    pub border_hover: bool,
-    /// Screen area of the main pane, for mouse wheel events.
+    /// Screen area of the selected session: the inner area of its tile.
     pub pane: Rect,
     /// The selected text in the main pane: (start, end) as (row, col) cells
     /// relative to the pane. It is set only if the agent did not ask for mouse events.
@@ -110,6 +99,33 @@ pub struct App {
     selecting: bool,
     /// The time and pane cell of the last left click, to find a double click.
     last_click: Option<(Instant, (u16, u16))>,
+    /// True: only the focused session shows, at full size.
+    pub zoom: bool,
+    /// The full area above the status bar. Overlays use it.
+    pub main: Rect,
+    /// The split tree of the session tiles.
+    pub layout: ui::Tiles,
+    /// The id of the session that had the focus in the last frame. A hidden
+    /// session that the user selects takes the tile of this session.
+    pub last_focus: Option<String>,
+    /// The number of sessions that have no tile, because no tile is safe to split.
+    pub hidden: usize,
+    /// Screen areas of the tiles: (inner area, session index).
+    pub tiles: Vec<(Rect, usize)>,
+    /// Ids of sessions that stopped work while they were not focused.
+    pub attention: HashSet<String>,
+    /// The last status of each session, to find a change from busy to idle.
+    last_status: HashMap<String, Status>,
+    /// Ids of sessions that were idle at least one time. The first change to
+    /// idle is the end of the start of the agent, and this is not real work.
+    started: HashSet<String>,
+    /// The time of the last change of a session size. A resize makes the
+    /// agent draw again, and this is not real work.
+    pub resized_at: Option<Instant>,
+    /// The text of the open paste. See `handle_batch`.
+    paste: String,
+    /// The time of the last key of the open paste. `None` if no paste is open.
+    paste_at: Option<Instant>,
 }
 
 /// Maximum time between two clicks that make a double click.
@@ -124,18 +140,23 @@ impl App {
             mode: Mode::Normal,
             quit: false,
             prefix,
-            sidebar_hits: Vec::new(),
-            plus_hit: None,
             pick_hits: Vec::new(),
-            sidebar_wide: true,
-            sidebar_cols: ui::SIDEBAR_WIDE,
-            side: Rect::default(),
-            resizing: false,
-            border_hover: false,
             pane: Rect::default(),
             selection: None,
             selecting: false,
             last_click: None,
+            zoom: false,
+            main: Rect::default(),
+            layout: ui::Tiles::default(),
+            last_focus: None,
+            hidden: 0,
+            tiles: Vec::new(),
+            attention: HashSet::new(),
+            last_status: HashMap::new(),
+            resized_at: None,
+            started: HashSet::new(),
+            paste: String::new(),
+            paste_at: None,
         }
     }
 
@@ -195,7 +216,7 @@ impl App {
         };
         let cur_name = cur.provider.name.clone();
         let source_id = cur.id.clone();
-        // Open sessions come first, in sidebar order. Their key starts with "session:".
+        // Open sessions come first, in session order. Their key starts with "session:".
         let mut items: Vec<String> = m
             .tree()
             .into_iter()
@@ -309,6 +330,33 @@ impl App {
         }
     }
 
+    /// Finds sessions that stopped work while they were not focused, and marks
+    /// them for attention. The focused session never has the mark.
+    fn track_status(&mut self, m: &Manager) {
+        // A resize makes the agents draw again. Ignore this output.
+        let settle = self.resized_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let mut seen = HashMap::new();
+        for (i, s) in m.sessions.iter().enumerate() {
+            let now = s.status();
+            let before = self.last_status.get(&s.id).copied();
+            let became_idle = before == Some(Status::Busy) && now == Status::Idle;
+            if !settle && became_idle && i != m.selected && self.started.contains(&s.id) {
+                self.attention.insert(s.id.clone());
+            }
+            if now == Status::Idle {
+                self.started.insert(s.id.clone());
+            }
+            seen.insert(s.id.clone(), now);
+        }
+        if let Some(s) = m.current() {
+            self.attention.remove(&s.id);
+        }
+        // Remove closed sessions.
+        self.attention.retain(|id| seen.contains_key(id));
+        self.started.retain(|id| seen.contains_key(id));
+        self.last_status = seen;
+    }
+
     /// Handles all events that are ready at one time.
     ///
     /// The Windows console does not send paste events. A paste arrives as many
@@ -316,34 +364,59 @@ impl App {
     /// joins a long run of plain key events into one paste. The agent then
     /// gets the full text at once and does not submit a part of it.
     ///
-    /// The console writes a paste in chunks. The event loop waits up to
-    /// `PASTE_GAP` for the next chunk, so the chunks of one paste arrive in
-    /// one batch.
+    /// The console writes a big paste in many chunks, and the gap between
+    /// two chunks can be long. Thus a paste stays open after its batch: the
+    /// plain keys of the next batches join it, also a short run. The paste
+    /// goes to the target when no key comes for `PASTE_IDLE`
+    /// (`flush_idle_paste`), or when a different event comes.
     pub fn handle_batch(&mut self, events: Vec<Event>, shared: &Shared) {
         let mut i = 0;
         while i < events.len() && !self.quit {
-            let mut end = i;
-            while end < events.len() {
-                let ev = &events[end];
-                let release = matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release);
-                if release || plain_char(ev).is_some() {
-                    end += 1;
-                } else {
-                    break;
+            let ev = &events[i];
+            if self.paste_at.is_some() {
+                if is_release(ev) {
+                    i += 1;
+                    continue;
                 }
+                if let Some(c) = plain_char(ev) {
+                    self.paste.push(c);
+                    self.paste_at = Some(Instant::now());
+                    i += 1;
+                    continue;
+                }
+                // A different event ends the paste. Send the paste first.
+                self.flush_paste(shared);
             }
+            let end = run_end(&events, i);
             if matches!(self.mode, Mode::Normal | Mode::Rename { .. } | Mode::Prompt(_)) && end - i >= PASTE_RUN_MIN {
-                let text: String = events[i..end].iter().filter_map(plain_char).collect();
-                let mut m = shared.lock().unwrap();
-                self.selection = None;
-                self.selecting = false;
-                self.on_paste(&text, &mut m);
+                self.paste.extend(events[i..end].iter().filter_map(plain_char));
+                self.paste_at = Some(Instant::now());
                 i = end;
             } else {
                 self.handle(events[i].clone(), shared);
                 i += 1;
             }
         }
+    }
+
+    /// Sends the open paste if no key came for `PASTE_IDLE`.
+    pub fn flush_idle_paste(&mut self, shared: &Shared) {
+        if self.paste_at.is_some_and(|t| t.elapsed() >= PASTE_IDLE) {
+            self.flush_paste(shared);
+        }
+    }
+
+    /// Sends the open paste to its target as one paste.
+    fn flush_paste(&mut self, shared: &Shared) {
+        self.paste_at = None;
+        let text = std::mem::take(&mut self.paste);
+        if text.is_empty() {
+            return;
+        }
+        let mut m = shared.lock().unwrap();
+        self.selection = None;
+        self.selecting = false;
+        self.on_paste(&text, &mut m);
     }
 
     pub fn handle(&mut self, ev: Event, shared: &Shared) {
@@ -365,13 +438,11 @@ impl App {
             return;
         }
         let pos = Position::new(me.column, me.row);
-        if self.on_resize_mouse(me, pos) {
-            return;
-        }
         if matches!(self.mode, Mode::Pick(_)) {
             // In a pick, only a click on a target counts. This keeps the selected session.
             if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
-                && let Some(&(_, idx)) = self.pick_hits.iter().find(|(r, _)| r.contains(pos))
+                // The pick list is above the tiles, so its rows come last and win.
+                && let Some(&(_, idx)) = self.pick_hits.iter().rev().find(|(r, _)| r.contains(pos))
                 && let Mode::Pick(mut p) = std::mem::replace(&mut self.mode, Mode::Normal)
             {
                 p.selected = idx;
@@ -389,10 +460,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
                 self.selecting = false;
-                if let Some((_, i)) = self.sidebar_hits.iter().find(|(r, _)| r.contains(pos)) {
-                    m.select(*i);
-                } else if self.plus_hit.is_some_and(|r| r.contains(pos)) {
-                    self.open_new_session(m);
+                if let Some(&(_, i)) = self.tiles.iter().find(|(r, _)| r.contains(pos))
+                    && i != m.selected
+                {
+                    // A click on a tile that is not focused only moves the focus.
+                    m.select(i);
                 } else if in_pane {
                     let cell = self.pane_cell(pos);
                     let now = Instant::now();
@@ -438,47 +510,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// Handles the drag of the sidebar border. Returns true if the event is
-    /// part of a resize, so that the caller does not handle it again.
-    fn on_resize_mouse(&mut self, me: &crossterm::event::MouseEvent, pos: Position) -> bool {
-        let border = self.side.right().saturating_sub(1);
-        let on_border = self.side.width > 0 && pos.x == border && pos.y >= self.side.y && pos.y < self.side.bottom();
-        // Highlight the border while the pointer is on it or the user drags it.
-        self.border_hover = self.resizing || (on_border && matches!(self.mode, Mode::Normal));
-        match me.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if matches!(self.mode, Mode::Normal)
-                    && self.side.width > 0
-                    && pos.x == border
-                    && pos.y >= self.side.y
-                    && pos.y < self.side.bottom() =>
-            {
-                self.selection = None;
-                self.selecting = false;
-                self.resizing = true;
-                true
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.resizing => {
-                let total = self.side.width + self.pane.width;
-                self.sidebar_wide = true;
-                self.sidebar_cols = (pos.x + 1).clamp(ui::SIDEBAR_COMPACT, ui::sidebar_max(total));
-                true
-            }
-            MouseEventKind::Up(MouseButton::Left) if self.resizing => {
-                self.resizing = false;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Changes the width of the wide sidebar by `delta` columns.
-    fn resize_sidebar(&mut self, delta: i16, total: u16) {
-        let cols = self.sidebar_cols.saturating_add_signed(delta);
-        self.sidebar_cols = cols.clamp(ui::SIDEBAR_COMPACT, ui::sidebar_max(total));
-        self.sidebar_wide = true;
     }
 
     /// Returns the (row, col) of a screen position inside the main pane.
@@ -550,11 +581,20 @@ impl App {
         // The view moves, so the old selection points to other text.
         self.selection = None;
         self.selecting = false;
-        if !matches!(self.mode, Mode::Normal) || !self.pane.contains(Position::new(me.column, me.row)) {
+        if !matches!(self.mode, Mode::Normal) {
             return;
         }
+        let pos = Position::new(me.column, me.row);
+        // In the grid, the wheel acts on the tile under the pointer.
+        let (area, index) = if let Some(&(a, i)) = self.tiles.iter().find(|(r, _)| r.contains(pos)) {
+            (a, i)
+        } else if self.pane.contains(pos) {
+            (self.pane, m.selected)
+        } else {
+            return;
+        };
         let up = me.kind == MouseEventKind::ScrollUp;
-        let Some(s) = m.current() else { return };
+        let Some(s) = m.sessions.get(index) else { return };
         let Ok(mut parser) = s.parser.lock() else { return };
         let (mode, enc, alt, app_cursor) = {
             let sc = parser.screen();
@@ -562,8 +602,8 @@ impl App {
         };
         if mode != vt100::MouseProtocolMode::None {
             drop(parser);
-            let col = me.column.saturating_sub(self.pane.x) + 1;
-            let row = me.row.saturating_sub(self.pane.y) + 1;
+            let col = me.column.saturating_sub(area.x) + 1;
+            let row = me.row.saturating_sub(area.y) + 1;
             let button: u16 = if up { 64 } else { 65 };
             let bytes = if enc == vt100::MouseProtocolEncoding::Sgr {
                 format!("\x1b[<{button};{col};{row}M").into_bytes()
@@ -680,7 +720,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if n > 0 => p.selected = (p.selected + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') if n > 0 => p.selected = (p.selected + 1) % n,
             KeyCode::Char(c @ '1'..='9') => {
-                // The number is the number of the session in the sidebar.
+                // The number is the number of the session in its tile title.
                 if let Some(s) = m.sessions.get(c as usize - '1' as usize)
                     && let Some(pos) = p.items.iter().position(|k| k.strip_prefix("session:") == Some(s.id.as_str()))
                 {
@@ -811,9 +851,10 @@ impl App {
             }
             'x' if n > 0 => self.mode = Mode::Confirm(Confirm::Close(m.selected)),
             'q' => self.mode = Mode::Confirm(Confirm::Quit),
-            'b' => self.sidebar_wide = !self.sidebar_wide,
-            '<' => self.resize_sidebar(-2, self.side.width + self.pane.width),
-            '>' => self.resize_sidebar(2, self.side.width + self.pane.width),
+            'z' => {
+                self.zoom = !self.zoom;
+                m.notify(if self.zoom { "Zoom on." } else { "Zoom off." });
+            }
             '?' => self.mode = Mode::Help,
             _ => {}
         }
@@ -992,9 +1033,10 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
     let mut app = App::new(prefix);
     {
         let size = terminal.size()?;
-        let pane = ui::pane_area(Rect::new(0, 0, size.width, size.height), app.sidebar_wide, app.sidebar_cols);
+        let pane = ui::split(Rect::new(0, 0, size.width, size.height)).0;
         let mut m = shared.lock().unwrap();
-        m.resize_all(pane.height, pane.width);
+        // A tile border uses 2 rows and 2 columns.
+        m.set_default_size(pane.height.saturating_sub(2), pane.width.saturating_sub(2));
         for name in &start {
             if let Err(e) = m.create(name, None) {
                 m.notify(format!("Cannot start `{name}`: {e:#}"));
@@ -1010,6 +1052,7 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
             let mut m = shared.lock().unwrap();
             m.tick();
             app.check_review(&mut m);
+            app.track_status(&m);
             terminal.draw(|f| ui::draw(f, &mut app, &mut m))?;
         }
         if event::poll(Duration::from_millis(30))? {
@@ -1031,26 +1074,53 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
             }
             app.handle_batch(batch, &shared);
         }
+        app.flush_idle_paste(&shared);
     }
     Ok(())
 }
 
+/// Returns true if the event is a key release.
+fn is_release(ev: &Event) -> bool {
+    matches!(ev, Event::Key(k) if k.kind == KeyEventKind::Release)
+}
+
+/// Returns the end of the run of plain key events that starts at `start`.
+/// The run includes key release events.
+fn run_end(events: &[Event], start: usize) -> usize {
+    let mut end = start;
+    while end < events.len() && (is_release(&events[end]) || plain_char(&events[end]).is_some()) {
+        end += 1;
+    }
+    end
+}
+
 /// Returns the character that a plain key event types, or `None`.
+///
+/// Ctrl and Alt together are AltGr on Windows. Many keyboard layouts type
+/// characters such as `@`, `{` or `\` with AltGr, so these keys are plain.
 fn plain_char(ev: &Event) -> Option<char> {
     let Event::Key(k) = ev else { return None };
-    if k.kind == KeyEventKind::Release || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+    if k.kind == KeyEventKind::Release {
+        return None;
+    }
+    let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    let alt_gr = k.modifiers.contains(ctrl_alt);
+    if k.modifiers.intersects(ctrl_alt) && !alt_gr {
         return None;
     }
     match k.code {
-        KeyCode::Char(c) => Some(c),
-        KeyCode::Enter => Some('\n'),
-        KeyCode::Tab => Some('\t'),
+        KeyCode::Char(c) if !c.is_control() => Some(c),
+        KeyCode::Enter if !alt_gr => Some('\n'),
+        KeyCode::Tab if !alt_gr => Some('\t'),
         _ => None,
     }
 }
 
 /// A run of this many plain key events in one batch counts as a paste.
 const PASTE_RUN_MIN: usize = 8;
+
+/// An open paste goes to its target when no key comes for this time.
+const PASTE_IDLE: Duration = Duration::from_millis(150);
 
 /// Wait between the chunks of a paste that arrives in chunks.
 const PASTE_GAP: Duration = Duration::from_millis(50);
@@ -1093,6 +1163,69 @@ mod tests {
             kind: KeyEventKind::Release,
             state: KeyEventState::NONE,
         })
+    }
+
+    fn shared() -> Shared {
+        let cfg = crate::config::Config::parse("").unwrap();
+        std::sync::Arc::new(std::sync::Mutex::new(Manager::new("asmtest".into(), cfg, "http://127.0.0.1:1".into())))
+    }
+
+    fn chars(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|c| if c == '\n' { Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) } else { key_char(c) })
+            .collect()
+    }
+
+    #[test]
+    fn paste_joins_chunks_of_many_batches() {
+        let shared = shared();
+        let mut app = App::new('a');
+        app.handle_batch(chars("first chunk\nof the paste\n"), &shared);
+        // A short chunk with an Enter key joins the open paste. It is not a key.
+        app.handle_batch(chars("x\n"), &shared);
+        app.handle_batch(chars("last chunk"), &shared);
+        assert_eq!(app.paste, "first chunk\nof the paste\nx\nlast chunk");
+        assert!(app.paste_at.is_some());
+    }
+
+    #[test]
+    fn paste_ends_at_a_different_event() {
+        let shared = shared();
+        let mut app = App::new('a');
+        let mut events = chars("pasted text here");
+        events.push(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        app.handle_batch(events, &shared);
+        assert!(app.paste.is_empty());
+        assert!(app.paste_at.is_none());
+    }
+
+    #[test]
+    fn idle_paste_is_sent() {
+        let shared = shared();
+        let mut app = App::new('a');
+        app.handle_batch(chars("pasted text here"), &shared);
+        app.flush_idle_paste(&shared);
+        assert!(app.paste_at.is_some(), "the paste must wait for PASTE_IDLE");
+        app.paste_at = Some(Instant::now() - PASTE_IDLE);
+        app.flush_idle_paste(&shared);
+        assert!(app.paste.is_empty());
+        assert!(app.paste_at.is_none());
+    }
+
+    #[test]
+    fn short_typing_is_not_a_paste() {
+        let shared = shared();
+        let mut app = App::new('a');
+        app.handle_batch(chars("hi\n"), &shared);
+        assert!(app.paste_at.is_none());
+    }
+
+    #[test]
+    fn alt_gr_chars_are_plain() {
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(plain_char(&Event::Key(KeyEvent::new(KeyCode::Char('@'), ctrl_alt))), Some('@'));
+        assert_eq!(plain_char(&Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))), None);
+        assert_eq!(plain_char(&Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))), None);
     }
 
     #[test]

@@ -1,10 +1,12 @@
-//! Draws the screen: the sidebar, the main pane, the status bar and popups.
+//! Draws the screen: the session tiles, the status bar and popups.
 
+mod grid;
 mod palette;
 mod pane;
 mod prompt;
-mod sidebar;
 mod status;
+
+pub use grid::Tiles;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -13,46 +15,37 @@ use ratatui::style::Color;
 use crate::app::App;
 use crate::manager::Manager;
 
-/// The width of the compact sidebar: icons and status dots only.
-pub const SIDEBAR_COMPACT: u16 = 6;
-/// The default width of the wide sidebar: folder and heading of each session.
-pub const SIDEBAR_WIDE: u16 = 28;
-
-/// Returns the largest sidebar width: half of the terminal, so the pane keeps
-/// at least half of the space.
-pub fn sidebar_max(total: u16) -> u16 {
-    (total / 2).max(SIDEBAR_COMPACT)
-}
-
-/// Returns the sidebar width. `cols` is the width that the user chose for the
-/// wide sidebar. The result is never more than `sidebar_max`.
-pub fn sidebar_width(total: u16, wide: bool, cols: u16) -> u16 {
-    if wide { cols.clamp(SIDEBAR_COMPACT, sidebar_max(total)) } else { SIDEBAR_COMPACT }
-}
-
-/// Splits the full area into (sidebar, pane, status bar).
-pub fn split(area: Rect, wide: bool, cols: u16) -> (Rect, Rect, Rect) {
-    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-    let width = sidebar_width(main.width, wide, cols);
-    let [side, pane] = Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(main);
-    (side, pane, status)
-}
-
-pub fn pane_area(area: Rect, wide: bool, cols: u16) -> Rect {
-    split(area, wide, cols).1
+/// Splits the full area into (pane, status bar).
+pub fn split(area: Rect) -> (Rect, Rect) {
+    let [pane, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    (pane, status)
 }
 
 pub fn draw(f: &mut Frame, app: &mut App, m: &mut Manager) {
-    let (side, pane, status) = split(f.area(), app.sidebar_wide, app.sidebar_cols);
-    app.side = side;
+    let (pane, status) = split(f.area());
+    app.main = pane;
     app.pane = pane;
-    m.resize_all(pane.height, pane.width);
-    sidebar::draw(f, side, app, m);
+    // A new session starts with the size of a full tile. The next frame
+    // gives it the size of its own tile.
+    m.set_default_size(pane.height.saturating_sub(2), pane.width.saturating_sub(2));
     let inline = matches!(app.mode, crate::app::Mode::Rename { .. } | crate::app::Mode::Prompt(_));
-    pane::draw(f, pane, m, app.selection, inline);
+    grid::sync(pane, app, m);
+    // A resize makes the agents draw again. Mark the time, so that the
+    // attention check ignores this output.
+    if grid::resize(pane, app, m) {
+        app.resized_at = Some(std::time::Instant::now());
+    }
+    if m.sessions.is_empty() {
+        app.tiles.clear();
+        app.pick_hits.clear();
+        pane::draw(f, pane, m, None, inline);
+    } else {
+        grid::draw(f, pane, app, m, inline);
+        palette::draw_pick(f, pane, app, m);
+    }
     status::draw(f, status, app, m);
-    palette::draw_overlay(f, pane, app, m);
-    prompt::draw(f, pane, app);
+    palette::draw_overlay(f, app.main, app, m);
+    prompt::draw(f, app.main, app);
 }
 
 pub fn parse_color(s: &str) -> Color {

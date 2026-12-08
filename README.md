@@ -2,7 +2,7 @@
 
 `agent-swarm` is a terminal multiplexer for AI CLI agents. It runs Claude Code, opencode, GitHub Copilot CLI, Qwen Code and other CLIs in one terminal.
 
-- A nav bar on the left shows one entry for each open session. Each entry shows the folder of the session and the heading that the agent gives to its current task. A session that a handoff starts appears under its parent, indented with a `└` mark for each level. Click an entry, or use the keys, to view that session.
+- Each open session shows in its own tile, so you see all agents at the same time. The title of a tile shows the number, the status, the folder of the session and the heading that the agent gives to its current task. Click a tile, or use the keys, to focus that session.
 - You can send a prompt from one session to a different session.
 - Agents can send tasks to other sessions through a local MCP server.
 - A handoff moves a session to a different provider. The old agent writes a compact summary of its context, and the new agent continues from that summary.
@@ -10,20 +10,18 @@
 - Plan mode: one session (model) writes an implementation plan. You examine and edit the plan, then send it to a different session (model) that implements it.
 
 ```
-+----------------------------+--------------------------------+
-| 1CC ●  agent-swarm         |                                |
-|   Fix sidebar layout       |  live screen of the selected   |
-|                            |  agent                         |
-|▌2OC ●2 api-server          |                                |
-|   Write parser tests       |                                |
-|                            |                                |
-|  + new                     |                                |
-+----------------------------+--------------------------------+
-| agent-swarm  2 opencode · Write parser tests · idle · E:pi-server |
-+-------------------------------------------------------------+
++--------------------------------+--------------------------------+
+|┏ 1 CC ● agent-swarm · Fix la… ┓|┌ 2 OC ●2 api-server · Write… ┐|
+|┃ live screen of the focused   ┃|│ live screen of session 2    │|
+|┃ agent                        ┃|│                             │|
+|┃                              ┃|├ 3 CC ● docs ────────────────┤|
+|┃                              ┃|│ live screen of session 3    │|
+|┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|└─────────────────────────────┘|
+| agent-swarm  1 claude · Fix layout · busy · E:gent-swarm        |
++-----------------------------------------------------------------+
 ```
 
-The heading comes from the terminal window title that the agent sets (OSC 0 or OSC 2). Claude Code sets a short heading for each task. If an agent sets no title, the entry shows the provider name. Press `Ctrl+A`, then `b`, to change between the wide sidebar and a compact sidebar with icons only.
+The heading comes from the terminal window title that the agent sets (OSC 0 or OSC 2). Claude Code sets a short heading for each task. If an agent sets no title, the tile shows only the folder.
 
 Status dots: `○` starting, yellow `●` busy, green `●` idle, red `✕` exited. A cyan number shows the queued prompts. A magenta `→` shows a handoff in progress. A blue `⚙` shows a worker that works on its task, and a green `✓` shows a worker that finished. A blue `⚙2` on a parent shows the number of its active workers. A magenta `P` shows a session that writes a plan, and `P✓` shows a plan that waits for your review.
 
@@ -58,17 +56,16 @@ All keys go to the selected agent. To give a command to `agent-swarm`, press the
 | `n` | New session |
 | `1`-`9` | Select a session |
 | `j` / `k` | Next / previous session |
-| `s` | Send a prompt to a different session. A highlight moves over the sidebar (`↑↓`, `j`/`k`, `1`-`9`, `Enter` or a click). Then an input bar opens at the bottom of the pane |
-| `r` | Rename this session. You edit the name in the sidebar row (in the status bar if the sidebar is compact). An empty name resets it to the heading of the agent |
-| `h` | Handoff: move this session to a different provider. A highlight moves over the open sessions and the provider rows in the sidebar |
+| `s` | Send a prompt to a different session. A list of the sessions opens, and the tile of the selected target gets a cyan border (`↑↓`, `j`/`k`, `1`-`9`, `Enter`, or a click on a row or a tile). Then an input bar opens at the bottom of the pane |
+| `r` | Rename this session. You edit the name in the status bar. An empty name resets it to the folder of the session |
+| `h` | Handoff: move this session to a different provider. A list of the open sessions and the providers opens |
 | `u` | Cancel the handoff or discard the plan of this session |
 | `w` | Start a worker for one task. This session gets its report |
 | `P` | Plan: start a planner session for a task |
 | `m` | Plan: ask this session for a plan from its conversation |
 | `o` | Plan: examine the plan of this session and send it to an agent |
 | `x` | Close this session. The status bar asks for confirmation: `y` = yes, other key = no |
-| `b` | Show or hide the folder and heading in the sidebar |
-| `<` / `>` | Make the sidebar narrower or wider. You can also drag its right border with the mouse. |
+| `z` | Zoom: show only the focused session, at full size. Press `z` again for all tiles. The status bar shows `zoom` |
 | `q` | Quit. The status bar asks for confirmation |
 | `Ctrl+A` | Send `Ctrl+A` to the agent |
 | `?` | Help |
@@ -80,6 +77,16 @@ In the prompt box, `Enter` sends the prompt. `Alt+Enter` or `Ctrl+J` adds a new 
 ### Prompt delivery
 
 A prompt goes into the queue of the target session. When the target is idle, `agent-swarm` types the prompt into the agent and submits it. "Idle" means that the agent sent no output for `idle_ms` milliseconds.
+
+### Tiles
+
+All sessions show as tiles. There is no sidebar.
+
+- A new session splits the largest tile into two equal parts. The cut goes across the longer side of the tile, so the parts stay easy to read.
+- The program splits a tile only if each part is at least 40 columns wide and 10 rows high. If no tile is safe to split, the new session has no tile. The status bar shows the number of hidden sessions. When you select a hidden session (`1`-`9`, `j`/`k`), it takes the tile of the session that had the focus.
+- When a session closes, the other part of its split gets the full space.
+- The tile with the thick border is the focused session. Keys go to this session. Click a tile to focus it. The mouse wheel scrolls the tile under the pointer.
+- If a session that is not focused stops work, the border of its tile becomes yellow and its title shows `!`. The mark goes when you focus the session. The first stop after the agent starts and the redraw after a resize do not set the mark.
 
 ### MCP tools for agents
 
@@ -158,7 +165,7 @@ idle_ms = 1500
 [[provider]]
 name = "claude"              # the key for the CLI and for MCP targets
 label = "Claude Code"
-icon = "CC"                  # 1-2 characters for the sidebar
+icon = "CC"                  # 1-2 characters for the tile title
 color = "#d97757"
 command = "claude"           # found on PATH; a .cmd file also works
 args = []
@@ -215,4 +222,4 @@ Logs go to `%TEMP%\<name>\<name>.log`, because the TUI uses the terminal.
 - The idle detection uses the time since the last output. If an agent animates its screen when it waits, it stays "busy". Set a larger `idle_ms` for that provider, or a smaller one for a fast agent.
 - `read_session_output` reads the screen and the scrollback of the terminal emulator. It cannot read a full-screen TUI history that the agent itself scrolls.
 - The heading is only as good as the window title of the agent. Some CLIs set no title, or set only their own name.
-- The mouse is used for the sidebar. Agents do not get mouse events.
+- An agent gets mouse events only in the focused tile, and only if the agent asks for them. If not, the mouse selects and copies text.

@@ -10,6 +10,7 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 use super::centered;
 use crate::app::Selection;
 use crate::manager::Manager;
+use crate::session::Session;
 
 /// If `hide_cursor` is true, the agent cursor is not shown. An inline input has its own cursor.
 pub fn draw(f: &mut Frame, area: Rect, m: &Manager, selection: Option<Selection>, hide_cursor: bool) {
@@ -26,6 +27,12 @@ pub fn draw(f: &mut Frame, area: Rect, m: &Manager, selection: Option<Selection>
         f.render_widget(p, centered(area, area.width, 5));
         return;
     };
+    draw_screen(f, area, s, selection, hide_cursor);
+}
+
+/// Draws the screen of a session in `area`. If `hide_cursor` is true, the
+/// agent cursor is not shown. An inline input has its own cursor.
+pub fn draw_screen(f: &mut Frame, area: Rect, s: &Session, selection: Option<Selection>, hide_cursor: bool) {
     let Ok(parser) = s.parser.lock() else { return };
     let screen = parser.screen();
     let mut cursor = Cursor::default();

@@ -30,18 +30,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
         }
         Mode::Rename { target_id, input } => {
             spans.push(badge(" RENAME ", Color::Cyan));
-            if app.sidebar_wide {
-                text = Some(vec![Span::raw(" Enter = save · empty text = reset · Esc = cancel")]);
-            } else {
-                // The compact sidebar has no room for the field. Edit it here.
-                let num = m.index_of(target_id).map_or(0, |i| i + 1);
-                let label = format!(" Rename session {num}: ");
-                let used = spans.iter().map(|s| s.width()).sum::<usize>() + label.chars().count();
-                let (t, col) = input.view((area.width as usize).saturating_sub(used + 1));
-                let mut v = vec![Span::raw(label)];
-                v.extend(field_spans(&t, col, Style::default().fg(Color::Cyan).add_modifier(Modifier::UNDERLINED)));
-                text = Some(v);
-            }
+            let num = m.index_of(target_id).map_or(0, |i| i + 1);
+            let label = format!(" Rename session {num}: ");
+            let used = spans.iter().map(|s| s.width()).sum::<usize>() + label.chars().count();
+            let (t, col) = input.view((area.width as usize).saturating_sub(used + 1));
+            let mut v = vec![Span::raw(label)];
+            v.extend(field_spans(&t, col, Style::default().fg(Color::Cyan).add_modifier(Modifier::UNDERLINED)));
+            text = Some(v);
         }
         Mode::Prompt(p) => {
             let (name, bg) = match p.kind {
@@ -70,6 +65,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
         if !s.queue.is_empty() {
             spans.push(Span::styled(format!(" · {} queued", s.queue.len()), Style::default().fg(Color::Cyan)));
         }
+    }
+
+    if app.hidden > 0 {
+        let text = format!(" · {} hidden (select one with 1-9 or j/k)", app.hidden);
+        spans.push(Span::styled(text, Style::default().fg(Color::Cyan)));
+    }
+    if app.zoom {
+        spans.push(Span::styled(" · zoom", Style::default().fg(Color::Cyan)));
     }
 
     if let Some(n) = m.notice() {
