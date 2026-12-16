@@ -43,7 +43,7 @@ fn draw_list(f: &mut Frame, area: Rect, p: &Palette) {
 fn draw_help(f: &mut Frame, area: Rect, m: &Manager) {
     let p = &m.config.prefix;
     let rows = [
-        ("n", "New session"),
+        ("n", "New session (also an orchestrator session)"),
         ("1-9", "Select a session"),
         ("j / k", "Next / previous session"),
         ("r", "Rename this session"),

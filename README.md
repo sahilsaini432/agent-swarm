@@ -7,6 +7,7 @@
 - Agents can send tasks to other sessions through a local MCP server.
 - A handoff moves a session to a different provider. The old agent writes a compact summary of its context, and the new agent continues from that summary.
 - A session can start a worker for one task. When the worker finishes, the parent session gets its report and a git snapshot, and tells you about the changes.
+- Orchestrator sessions: a cloud agent (Claude Code or Copilot CLI) divides the work, and local models (llama-server + opencode) write the code. Each task of the run shows live in its own read-only tile.
 - Plan mode: one session (model) writes an implementation plan. You examine and edit the plan, then send it to a different session (model) that implements it.
 
 ```
@@ -23,7 +24,7 @@
 
 The heading comes from the terminal window title that the agent sets (OSC 0 or OSC 2). Claude Code sets a short heading for each task. If an agent sets no title, the tile shows only the folder.
 
-Status dots: `○` starting, yellow `●` busy, green `●` idle, red `✕` exited. A cyan number shows the queued prompts. A magenta `→` shows a handoff in progress. A blue `⚙` shows a worker that works on its task, and a green `✓` shows a worker that finished. A blue `⚙2` on a parent shows the number of its active workers. A magenta `P` shows a session that writes a plan, and `P✓` shows a plan that waits for your review.
+Status dots: `○` starting, yellow `●` busy, green `●` idle, red `✕` exited. A cyan number shows the queued prompts. A magenta `→` shows a handoff in progress. A blue `⚙` shows a worker that works on its task, and a green `✓` shows a worker that finished. A blue `⚙2` on a parent shows the number of its active workers. A magenta `P` shows a session that writes a plan, and `P✓` shows a plan that waits for your review. A magenta `◆` shows an orchestrator session.
 
 ## Install
 
@@ -101,6 +102,7 @@ Each session gets its own MCP URL: `http://127.0.0.1:<port>/s/<session id>/mcp`.
 | `list_workers` | Lists your workers with their state (`running`, `reporting`, `done`) and session status. |
 | `finish_task(report)` | The worker gives its report to the parent session. |
 | `submit_plan(plan)` | The planner gives its implementation plan. The user examines it and sends it to an agent. |
+| `orch_run(plan)`, `orch_status`, `orch_stop(mode)`, `orch_cleanup(run)`, `orch_estimate(level, ...)` | Only for orchestrator sessions. See [Orchestrator sessions](#orchestrator-sessions). |
 
 A `target` is a session number (`"2"`), a session id (`"s3"`) or a provider name (`"opencode"`).
 
@@ -154,6 +156,39 @@ The executor gets an EXECUTE PLAN prompt with the plan. If you send a plan from 
 
 **Without the hook.** If you use the plan mode of a CLI without the hook, do not approve the plan in the CLI. Approval makes the agent implement the plan in the same session. Select the option that keeps the plan mode (in Claude Code, "No, keep planning"), then press `Ctrl+A`, then `m`.
 
+### Orchestrator sessions
+
+An orchestrator session plans the work, and local models write the code. It uses the orchestrator skill (`E:/Projects/orchestrator`, installed with `node install.js`): `scheduler.js` loads the models in llama-server, runs opencode workers in git worktrees, verifies, merges and runs the fix loop.
+
+1. Press `Ctrl+A`, then `n`. Select `◆ Orchestrator session · Claude Code` or `◆ Orchestrator session · GitHub Copilot CLI`. Only providers with `orchestrator = true` show.
+2. The session starts with the `orch_args` of its provider. These args block the file edit tools of the CLI. Then the session gets the instructions from `prompt_file` as its first prompt.
+3. Give the session a task. The agent reads the repo, divides the work, estimates the budgets (`orch_estimate`) and starts the run (`orch_run`).
+4. One read-only tile opens for each task, under the orchestrator session. It shows the live work of the worker: text, tool calls, steps, verify and merge. The tile title shows the task, the job type (`new`, `fix`, `analysis`, `escalate`), the model, the tokens and the state. You cannot type into these tiles.
+5. The status bar shows an `ORCH` badge for the orchestrator session and its task tiles, for example `run ra · 2/5 merged · 1 running · Q38-27B`.
+6. When the run ends, the session gets a RUN REPORT prompt: the tasks, the final check and the diff stat of `orch/<run>/main`. The task tiles close. The agent reviews the diff and gives you the merge command. Only you merge. Nothing is pushed.
+
+The folder must be a git repo. The run state is in `.orchestrator/` (excluded from git). A new run moves the state of the earlier run to `.orchestrator/runs/<run>/`.
+
+**Stop.** Ask the agent to stop the run (`orch_stop`). If you close the orchestrator session, its run stops too. If you quit with an active run, `agent-swarm` stops the run first and waits up to 30 seconds. The scheduler stops its workers and its llama-server.
+
+Config (`[orchestrator]` table):
+
+```toml
+[orchestrator]
+scripts = "~/.claude/skills/orchestrator/scripts"
+prompt_file = "~/.claude/skills/orchestrator/orchestrator-prompt.md"
+node = "node"
+port = 8092        # the llama-server port of the runs. Do not use a port of another server.
+env = {}           # extra env vars for the scripts
+
+[[provider]]
+name = "claude"
+orchestrator = true
+orch_args = ["--disallowedTools", "Edit,Write,NotebookEdit,Bash(git push:*)"]
+```
+
+**Note:** The Copilot flags in the default config (`--deny-tool write`) are not tested. Examine `copilot --help` before you use them.
+
 ## Config
 
 The first run writes the default config. To find the file, run `agent-swarm --print-config-path`. On Windows, the path is `%APPDATA%\agent-swarm\config\config.toml`.
@@ -179,6 +214,8 @@ hook_args = ["--settings", "{hook_settings_file}"]
 submit = "\\r"               # the bytes that submit a prompt
 idle_ms = 0                  # 0 = use the global value
 ```
+
+Orchestrator fields: `orchestrator = true` adds an orchestrator session of the provider to the "new session" list, and `orch_args` are its extra args. See [Orchestrator sessions](#orchestrator-sessions).
 
 Placeholders: `{app}`, `{session_id}`, `{mcp_url}`, `{mcp_config_file}`, `{hook_settings_file}` and `{exe}` (the path of `agent-swarm`, with `/` as the separator). `agent-swarm` writes the expanded `mcp_config` to `{mcp_config_file}` and the expanded `hook_settings` to `{hook_settings_file}` before it starts the session.
 

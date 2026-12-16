@@ -65,6 +65,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, m: &Manager) {
         if !s.queue.is_empty() {
             spans.push(Span::styled(format!(" · {} queued", s.queue.len()), Style::default().fg(Color::Cyan)));
         }
+        if let Some(b) = m.orch_badge(&s.id) {
+            spans.push(Span::raw(" "));
+            spans.push(badge(" ORCH ", Color::LightMagenta));
+            spans.push(Span::styled(format!(" {b}"), Style::default().fg(Color::LightMagenta)));
+        }
     }
 
     if app.hidden > 0 {
@@ -95,8 +100,18 @@ fn confirm_message(c: &Confirm, m: &Manager) -> String {
     match c {
         Confirm::Close(i) => {
             let name = m.sessions.get(*i).map(|s| s.title()).unwrap_or_default();
-            format!("Close session {} ({name})? The agent process stops.", i + 1)
+            let run = m
+                .sessions
+                .get(*i)
+                .is_some_and(|s| m.orch_runs.iter().any(|r| r.session_id == s.id && r.exit.is_none()));
+            let extra = if run { " Its orchestrator run stops too." } else { "" };
+            format!("Close session {} ({name})? The agent process stops.{extra}", i + 1)
         }
+        Confirm::Quit if m.active_orch_runs() > 0 => format!(
+            "Quit {}? All {} sessions stop. The orchestrator runs stop first (up to 30 s).",
+            m.app,
+            m.sessions.len()
+        ),
         Confirm::Quit => format!("Quit {}? All {} sessions stop.", m.app, m.sessions.len()),
     }
 }

@@ -37,6 +37,33 @@ pub struct OrchRun {
     pub tiles: Vec<String>,
     /// The RUN REPORT prompt, when it is made.
     pub report: Option<String>,
+    /// A short text for the status bar, from run.json. `tick_orch` makes it.
+    pub summary: String,
+    pub summary_at: Option<Instant>,
+}
+
+/// Returns a short text about a run for the status bar, for example
+/// "run ra · 2/5 merged · 1 running · small".
+pub fn summary_of(repo: &Path, run: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(repo.join(STATE_DIR).join("run.json")).ok()?).ok()?;
+    if v["run"] != run {
+        return None;
+    }
+    let tasks = v["tasks"].as_object()?;
+    let count = |s: &str| tasks.values().filter(|t| t["state"] == s).count();
+    let mut out = format!("run {run} · {}/{} merged", count("done"), tasks.len());
+    let running = v["running"].as_array().map_or(0, |a| a.len());
+    if running > 0 {
+        out += &format!(" · {running} running");
+    }
+    let stuck = count("needs-user") + count("blocked");
+    if stuck > 0 {
+        out += &format!(" · {stuck} need the user");
+    }
+    if let Some(mdl) = v["loaded"]["model"].as_str() {
+        out += &format!(" · {mdl}");
+    }
+    Some(out)
 }
 
 /// Returns the first prompt of an orchestrator session: one line that names
@@ -240,6 +267,8 @@ pub fn tool_run(shared: &Shared, caller: &str, plan: Value) -> String {
             exit: None,
             tiles: Vec::new(),
             report: None,
+            summary: format!("run {run} · starting"),
+            summary_at: None,
         });
         // One read-only tile for each task, under the orchestrator session.
         let ids: Vec<String> = dry["tasks"]
@@ -628,6 +657,48 @@ args = ["/q", "/k", "prompt $G"]
         assert!(tool_stop(&shared, "s1", "now").contains("no run"));
         let clean = tool_cleanup(&shared, "s1", "ra");
         assert!(clean.contains("orch/ra/main"), "{clean}");
+
+        // A second run whose worker never ends. A close of the orchestrator session stops it.
+        shared.lock().unwrap().config.orchestrator.env.insert("FAKE_OC_MODE".into(), "slow".into());
+        let plan = json!({ "run": "rb", "base": "orch/ra/main", "tasks": [
+            { "id": "T2", "model": "small", "budget": 16384, "prompt_text": "EDIT:T2.txt", "verify": "node check.js T2.txt" } ] });
+        let started = tool_run(&shared, "s1", plan);
+        assert!(started.starts_with("Run rb started"), "{started}");
+        let viewer = shared.lock().unwrap().orch_runs[1].tiles[0].clone();
+        let t0 = Instant::now();
+        loop {
+            let badge = {
+                let mut m = shared.lock().unwrap();
+                m.tick_orch();
+                m.orch_badge(&viewer).unwrap_or_default()
+            };
+            if badge.contains("1 running") {
+                assert!(badge.starts_with("run rb · 0/1 merged"), "{badge}");
+                break;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "the worker did not start: {badge}");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        {
+            let mut m = shared.lock().unwrap();
+            assert_eq!(m.orch_badge("s1"), m.orch_badge(&viewer));
+            assert_eq!(m.active_orch_runs(), 1);
+            m.close(0);
+            assert_eq!(std::fs::read_to_string(repo.join(".orchestrator/stop")).unwrap(), "now");
+        }
+        let t0 = Instant::now();
+        loop {
+            {
+                let mut m = shared.lock().unwrap();
+                m.tick_orch();
+                if m.active_orch_runs() == 0 && m.index_of(&viewer).is_none() {
+                    assert_eq!(m.orch_runs[1].exit, Some(130));
+                    break;
+                }
+            }
+            assert!(t0.elapsed().as_secs() < 60, "the run did not stop");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
 
         shared.lock().unwrap().sessions.clear();
         let _ = std::fs::remove_dir_all(&tmp);

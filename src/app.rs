@@ -87,6 +87,9 @@ pub struct Pick {
 pub struct App {
     pub mode: Mode,
     pub quit: bool,
+    /// Set when the user quits while orchestrator runs are active. The app
+    /// quits when the schedulers have ended, or after `ORCH_QUIT_WAIT`.
+    pub quitting: Option<Instant>,
     pub prefix: char,
     /// Screen areas of the pick targets (tiles and rows of the pick list):
     /// (area, index in `Pick.items`).
@@ -140,6 +143,7 @@ impl App {
         Self {
             mode: Mode::Normal,
             quit: false,
+            quitting: None,
             prefix,
             pick_hits: Vec::new(),
             pane: Rect::default(),
@@ -677,6 +681,11 @@ impl App {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     match c {
                         Confirm::Close(i) => m.close(i),
+                        Confirm::Quit if m.active_orch_runs() > 0 => {
+                            m.stop_orch_runs(None);
+                            self.quitting = Some(Instant::now());
+                            m.notify("Stopping the orchestrator runs before quit...");
+                        }
                         Confirm::Quit => self.quit = true,
                     }
                 }
@@ -1042,6 +1051,9 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// The longest wait at quit for the orchestrator schedulers to stop.
+const ORCH_QUIT_WAIT: Duration = Duration::from_secs(30);
+
 /// Runs the UI until the user quits.
 pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -> Result<()> {
     let prefix = shared.lock().unwrap().config.prefix_char();
@@ -1066,6 +1078,14 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
         {
             let mut m = shared.lock().unwrap();
             m.tick();
+            if let Some(t) = app.quitting
+                && (m.active_orch_runs() == 0 || t.elapsed() >= ORCH_QUIT_WAIT)
+            {
+                if m.active_orch_runs() > 0 {
+                    tracing::warn!("quit: {} scheduler(s) did not stop in time. They stop alone.", m.active_orch_runs());
+                }
+                app.quit = true;
+            }
             app.check_review(&mut m);
             app.track_status(&m);
             terminal.draw(|f| ui::draw(f, &mut app, &mut m))?;

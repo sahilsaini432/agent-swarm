@@ -183,6 +183,11 @@ impl Manager {
 
     pub fn close(&mut self, index: usize) {
         if index < self.sessions.len() {
+            // An orchestrator run stops with its session. Its task tiles close when the scheduler ends.
+            if self.sessions[index].orchestrator {
+                let id = self.sessions[index].id.clone();
+                self.stop_orch_runs(Some(&id));
+            }
             let mut s = self.sessions.remove(index);
             s.kill();
             self.handoffs.retain(|h| h.source_id != s.id);
@@ -728,10 +733,44 @@ impl Manager {
         self.tick_orch();
     }
 
+    /// The number of orchestrator runs whose scheduler still runs.
+    pub fn active_orch_runs(&self) -> usize {
+        self.orch_runs.iter().filter(|r| r.exit.is_none()).count()
+    }
+
+    /// Writes the stop file `now` for the active runs of the session
+    /// `session_id`, or of all sessions. The schedulers stop their workers and
+    /// their llama-server, then exit.
+    pub fn stop_orch_runs(&mut self, session_id: Option<&str>) {
+        for r in self.orch_runs.iter().filter(|r| r.exit.is_none() && session_id.is_none_or(|id| r.session_id == id)) {
+            match crate::orch::write_stop(&r.repo, "now") {
+                Ok(()) => tracing::info!("stop file written for run {}", r.run),
+                Err(e) => tracing::warn!("cannot write the stop file of run {}: {e}", r.run),
+            }
+        }
+    }
+
+    /// The status bar text of the run of the session `id`: its orchestrator
+    /// run, or the run of a task tile.
+    pub fn orch_badge(&self, id: &str) -> Option<String> {
+        let r = self.orch_runs.iter().rev().find(|r| r.session_id == id || r.tiles.iter().any(|t| t == id))?;
+        Some(match r.exit {
+            None => r.summary.clone(),
+            Some(c) => format!("{} · ended (exit {c})", r.summary),
+        })
+    }
+
     /// Finds the scheduler processes that ended. A background thread makes the
     /// RUN REPORT (it runs git), and the next tick queues it on the session.
     pub fn tick_orch(&mut self) {
         for r in &mut self.orch_runs {
+            // Read run.json at most once a second, while the run is active.
+            if (r.exit.is_none() || r.summary_at.is_none()) && r.summary_at.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+                if let Some(s) = crate::orch::summary_of(&r.repo, &r.run) {
+                    r.summary = s;
+                }
+                r.summary_at = Some(Instant::now());
+            }
             if r.exit.is_some() {
                 continue;
             }
@@ -744,6 +783,9 @@ impl Manager {
                 }
             };
             r.exit = Some(code);
+            if let Some(s) = crate::orch::summary_of(&r.repo, &r.run) {
+                r.summary = s;
+            }
             tracing::info!("orchestrator run {} ended with exit {code}", r.run);
             let (tx, app, repo, run, base, sid) =
                 (self.report_tx.clone(), self.app.clone(), r.repo.clone(), r.run.clone(), r.base.clone(), r.session_id.clone());
