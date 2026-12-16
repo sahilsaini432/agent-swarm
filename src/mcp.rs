@@ -104,6 +104,9 @@ impl AgentTools {
         if m.sessions[index].id == self.caller {
             return "error: the target is your own session.".into();
         }
+        if m.sessions[index].read_only {
+            return format!("error: session {} is a read-only viewer. It cannot take prompts.", index + 1);
+        }
         let from = m
             .index_of(&self.caller)
             .map(|i| format!("session {} ({})", i + 1, m.sessions[i].provider.display_name()))

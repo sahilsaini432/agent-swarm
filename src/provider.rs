@@ -51,6 +51,14 @@ pub struct Provider {
     /// Extra args that give the hook settings file to the program.
     #[serde(default)]
     pub hook_args: Vec<String>,
+    /// If true, the "new session" list offers an orchestrator session of
+    /// this provider. Use it only for cloud CLIs (Claude Code, Copilot CLI).
+    #[serde(default)]
+    pub orchestrator: bool,
+    /// Extra args for an orchestrator session. They block the file edit tools
+    /// of the CLI, because only the local workers write product code.
+    #[serde(default)]
+    pub orch_args: Vec<String>,
 }
 
 fn default_color() -> String {

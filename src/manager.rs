@@ -69,7 +69,8 @@ pub struct SessionInfo {
     pub status: String,
     pub queued: usize,
     pub cwd: String,
-    /// "worker" if a parent session started this session for one task.
+    /// "worker" if a parent session started this session for one task,
+    /// "planner", "orchestrator", or "viewer" for a read-only session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
 }
@@ -216,7 +217,11 @@ impl Manager {
                 status: s.status().as_str().to_string(),
                 queued: s.queue.len(),
                 cwd: s.cwd.display().to_string(),
-                role: if self.worker(&s.id).is_some() {
+                role: if s.orchestrator {
+                    Some("orchestrator".to_string())
+                } else if s.read_only {
+                    Some("viewer".to_string())
+                } else if self.worker(&s.id).is_some() {
                     Some("worker".to_string())
                 } else {
                     self.plan_of(&s.id).map(|_| "planner".to_string())
@@ -337,8 +342,34 @@ impl Manager {
     /// session is idle.
     pub fn enqueue(&mut self, index: usize, prompt: String) {
         if let Some(s) = self.sessions.get_mut(index) {
+            if s.read_only {
+                tracing::warn!("prompt for the read-only session {} dropped", s.id);
+                return;
+            }
             s.queue.push_back(prompt);
         }
+    }
+
+    /// Starts an orchestrator session of `provider` with its `orch_args`, and
+    /// queues the orchestrator instructions as its first prompt. Returns its id.
+    pub fn start_orchestrator(&mut self, provider: &str, cwd: Option<PathBuf>, focus: bool) -> Result<String> {
+        let p = self.config.provider(provider).cloned().ok_or_else(|| anyhow!("unknown provider `{provider}`"))?;
+        if !p.orchestrator {
+            return Err(anyhow!(
+                "`{}` is not an orchestrator provider. Set `orchestrator = true` in its config",
+                p.name
+            ));
+        }
+        if !p.has_mcp() {
+            return Err(anyhow!("`{}` has no `mcp_config`. An orchestrator session needs the MCP tools", p.name));
+        }
+        let prompt = crate::orch::first_prompt(&self.app, &self.config.orchestrator)?;
+        let id = self.create_opts(&p.name, cwd, focus, p.orch_args.clone())?;
+        let idx = self.sessions.len() - 1;
+        self.sessions[idx].orchestrator = true;
+        self.enqueue(idx, prompt);
+        self.notify(format!("Orchestrator session {} ({}) started.", idx + 1, p.display_name()));
+        Ok(id)
     }
 
     /// Starts a handoff from the session at `index` to `target_provider`.
@@ -875,6 +906,67 @@ mod tests {
         assert_eq!(resolve_target(&k, "OpenCode", None), Some(1));
         assert_eq!(resolve_target(&k, "claude code", None), Some(0));
         assert_eq!(resolve_target(&k, "gemini", None), None);
+    }
+
+    /// Starts real `cmd` sessions: an orchestrator session and a read-only session.
+    #[cfg(windows)]
+    #[test]
+    fn orchestrator_session_gets_its_args_and_prompt_and_viewers_get_no_input() {
+        let dir = std::env::temp_dir().join(format!("asm-orch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = dir.join("prompt.md");
+        std::fs::write(&prompt, "# ORCHESTRATOR SESSION\nORCH_BODY_MARK\n").unwrap();
+        let cfg = Config::parse(&format!(
+            r#"
+[orchestrator]
+prompt_file = "{}"
+[[provider]]
+name = "os"
+command = "cmd"
+args = ["/q", "/k", "prompt", "$G"]
+mcp_config = '{{"url":"{{mcp_url}}"}}'
+orchestrator = true
+orch_args = ["ORCH_ARG_MARK"]
+[[provider]]
+name = "plain"
+command = "cmd"
+args = ["/q", "/k", "prompt $G"]
+mcp_config = '{{"url":"{{mcp_url}}"}}'
+"#,
+            prompt.display().to_string().replace('\\', "/")
+        ))
+        .unwrap();
+        let mut m = Manager::new("asmorch".into(), cfg, "http://127.0.0.1:9".into());
+
+        let e = m.start_orchestrator("plain", Some(dir.clone()), true).unwrap_err();
+        assert!(format!("{e:#}").contains("not an orchestrator provider"));
+        assert!(m.sessions.is_empty());
+
+        m.start_orchestrator("os", Some(dir.clone()), true).unwrap();
+        let s = &m.sessions[0];
+        assert!(s.orchestrator && !s.read_only);
+        let q = s.queue.front().cloned().unwrap_or_default();
+        assert!(q.starts_with("[asmorch] This is an orchestrator session.") && q.contains("ORCH_BODY_MARK"), "{q}");
+        assert_eq!(m.list()[0].role.as_deref(), Some("orchestrator"));
+        // The orch_args go after the provider args: the prompt of cmd shows the mark.
+        let start = Instant::now();
+        while !m.sessions[0].output_text(20).contains("ORCH_ARG_MARK") && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(m.sessions[0].output_text(20).contains("ORCH_ARG_MARK"), "{}", m.sessions[0].output_text(20));
+
+        m.create("plain", Some(dir.clone())).unwrap();
+        m.sessions[1].read_only = true;
+        m.enqueue(1, "dropped".into());
+        assert!(m.sessions[1].queue.is_empty());
+        assert_eq!(m.list()[1].role.as_deref(), Some("viewer"));
+
+        // A missing prompt file stops the start before a session opens.
+        m.config.orchestrator.prompt_file = dir.join("none.md").display().to_string();
+        assert!(m.start_orchestrator("os", Some(dir.clone()), true).is_err());
+        assert_eq!(m.sessions.len(), 2);
+        m.sessions.clear();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

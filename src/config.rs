@@ -21,12 +21,28 @@ pub const DEFAULT_CONFIG: &str = r##"# Config for the AI CLI multiplexer.
 #   plan_args      extra args for a planner session (the native plan mode of the CLI)
 #   hook_settings  JSON settings with a hook that sends a finished plan to this program
 #   hook_args      extra args that give the hook settings file to the CLI
+#
+# Orchestrator fields:
+#   orchestrator   true = the "new session" list offers an orchestrator session of this provider
+#   orch_args      extra args for an orchestrator session (they block the file edit tools)
 
 # The key that starts a command. Format: "ctrl-<letter>".
 prefix = "ctrl-a"
 
 # Milliseconds without output before a session is "idle".
 idle_ms = 1500
+
+# Orchestrator sessions. The cloud agent divides the work, and local models
+# (llama-server + opencode) write the code. See the orchestrator skill.
+[orchestrator]
+# The folder of scheduler.js and tail-worker.js. "~" is the home folder.
+scripts = "~/.claude/skills/orchestrator/scripts"
+# The instructions that an orchestrator session gets as its first prompt.
+prompt_file = "~/.claude/skills/orchestrator/orchestrator-prompt.md"
+# The program that runs the scripts.
+node = "node"
+# The llama-server port for runs from this program. Use a port that no other server uses.
+port = 8092
 
 [[provider]]
 name = "claude"
@@ -41,6 +57,8 @@ plan_args = ["--permission-mode", "plan"]
 # multiplexer: continue in Claude, or send the plan to a different agent.
 hook_settings = '{"hooks":{"PreToolUse":[{"matcher":"ExitPlanMode","hooks":[{"type":"command","command":"\"{exe}\" --name {app} hook plan","timeout":600}]}]}}'
 hook_args = ["--settings", "{hook_settings_file}"]
+orchestrator = true
+orch_args = ["--disallowedTools", "Edit,Write,NotebookEdit,Bash(git push:*)"]
 
 [[provider]]
 name = "opencode"
@@ -59,6 +77,9 @@ color = "#a78bfa"
 command = "copilot"
 mcp_config = '{"mcpServers":{"{app}":{"type":"http","url":"{mcp_url}","tools":["*"]}}}'
 mcp_args = ["--additional-mcp-config", "@{mcp_config_file}"]
+orchestrator = true
+# Not tested: examine `copilot --help` and correct these flags if necessary.
+orch_args = ["--deny-tool", "write", "--deny-tool", "shell(git push)"]
 
 [[provider]]
 name = "qwen"
@@ -98,6 +119,70 @@ pub struct Config {
     pub idle_ms: u64,
     #[serde(default, rename = "provider")]
     pub providers: Vec<Provider>,
+    #[serde(default)]
+    pub orchestrator: OrchConfig,
+}
+
+/// The `[orchestrator]` table: where the orchestrator scripts are.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OrchConfig {
+    #[serde(default = "default_orch_scripts")]
+    pub scripts: String,
+    #[serde(default = "default_orch_prompt")]
+    pub prompt_file: String,
+    #[serde(default = "default_node")]
+    pub node: String,
+    #[serde(default = "default_orch_port")]
+    pub port: u16,
+}
+
+impl Default for OrchConfig {
+    fn default() -> Self {
+        Self {
+            scripts: default_orch_scripts(),
+            prompt_file: default_orch_prompt(),
+            node: default_node(),
+            port: default_orch_port(),
+        }
+    }
+}
+
+impl OrchConfig {
+    pub fn scripts_dir(&self) -> PathBuf {
+        expand_home(&self.scripts)
+    }
+
+    pub fn prompt_path(&self) -> PathBuf {
+        expand_home(&self.prompt_file)
+    }
+}
+
+fn default_orch_scripts() -> String {
+    "~/.claude/skills/orchestrator/scripts".into()
+}
+
+fn default_orch_prompt() -> String {
+    "~/.claude/skills/orchestrator/orchestrator-prompt.md".into()
+}
+
+fn default_node() -> String {
+    "node".into()
+}
+
+fn default_orch_port() -> u16 {
+    8092
+}
+
+/// Replaces a "~" at the start of a path with the home folder.
+pub fn expand_home(path: &str) -> PathBuf {
+    let home = || directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    if path == "~" {
+        return home().unwrap_or_default();
+    }
+    match (path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")), home()) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ => PathBuf::from(path),
+    }
 }
 
 fn default_prefix() -> String {
@@ -188,6 +273,23 @@ mod tests {
             serde_json::from_str(&crate::provider::expand(&claude.hook_settings, &v)).unwrap();
         let cmd = &json["hooks"]["PreToolUse"][0]["hooks"][0]["command"];
         assert_eq!(cmd, "\"C:/Program Files/crew/crew.exe\" --name crew hook plan");
+        // Only the cloud CLIs are orchestrator candidates.
+        let orch: Vec<_> = cfg.providers.iter().filter(|p| p.orchestrator).map(|p| p.name.as_str()).collect();
+        assert_eq!(orch, ["claude", "copilot"]);
+        assert_eq!(claude.orch_args[0], "--disallowedTools");
+        assert_eq!(cfg.orchestrator.port, 8092);
+        assert!(cfg.orchestrator.scripts_dir().ends_with(".claude/skills/orchestrator/scripts"));
+    }
+
+    #[test]
+    fn orchestrator_table_is_optional_and_home_expands() {
+        let cfg = Config::parse("[[provider]]\nname = \"x\"\ncommand = \"x\"\n").unwrap();
+        assert_eq!(cfg.orchestrator.node, "node");
+        assert!(!cfg.providers[0].orchestrator);
+        let home = directories::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        assert_eq!(expand_home("~/a/b"), home.join("a/b"));
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("C:/x"), PathBuf::from("C:/x"));
     }
 
     #[test]

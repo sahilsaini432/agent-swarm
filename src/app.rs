@@ -167,12 +167,17 @@ impl App {
     }
 
     fn open_new_session(&mut self, m: &Manager) {
-        let items = m
+        let mut items: Vec<(String, String)> = m
             .config
             .providers
             .iter()
             .map(|p| (p.name.clone(), format!("{}  {}  ({})", p.icon_text(), p.display_name(), p.command)))
             .collect();
+        // An orchestrator session plans the work and local models write the code.
+        // The key starts with "orch:".
+        items.extend(m.config.providers.iter().filter(|p| p.orchestrator).map(|p| {
+            (format!("orch:{}", p.name), format!("◆  Orchestrator session · {}", p.display_name()))
+        }));
         self.mode = Mode::Palette(Palette {
             kind: PaletteKind::NewSession,
             title: " New session: select a provider ".into(),
@@ -880,12 +885,20 @@ impl App {
     fn choose(&mut self, p: Palette, m: &mut Manager) {
         let key = p.items.get(p.selected).map(|(k, _)| k.clone());
         match p.kind {
-            PaletteKind::NewSession => {
-                if let Some(name) = key
-                    && let Err(e) = m.create(&name, None) {
+            PaletteKind::NewSession => match key {
+                Some(k) if k.starts_with("orch:") => {
+                    let name = &k["orch:".len()..];
+                    if let Err(e) = m.start_orchestrator(name, None, true) {
+                        m.notify(format!("Cannot start the orchestrator session: {e:#}"));
+                    }
+                }
+                Some(name) => {
+                    if let Err(e) = m.create(&name, None) {
                         m.notify(format!("Cannot start `{name}`: {e:#}"));
                     }
-            }
+                }
+                None => {}
+            },
             PaletteKind::WorkerProvider => {
                 if let Some(provider) = key {
                     let label = p.items[p.selected].1.clone();
