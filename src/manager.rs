@@ -36,9 +36,9 @@ pub struct Manager {
     pub review_request: Option<String>,
     /// The scheduler processes of the orchestrator sessions.
     pub orch_runs: Vec<crate::orch::OrchRun>,
-    /// RUN REPORT prompts that background threads made: (session id, prompt).
-    report_tx: Sender<(String, String)>,
-    report_rx: Receiver<(String, String)>,
+    /// RUN REPORT prompts that background threads made: (session id, run, prompt).
+    report_tx: Sender<(String, String, String)>,
+    report_rx: Receiver<(String, String, String)>,
     snap_tx: Sender<Snapshot>,
     snap_rx: Receiver<Snapshot>,
     notice: Option<(String, Instant)>,
@@ -145,6 +145,17 @@ impl Manager {
             .provider(provider_name)
             .cloned()
             .ok_or_else(|| anyhow!("unknown provider `{provider_name}`"))?;
+        self.spawn_with(provider, cwd, focus, extra_args)
+    }
+
+    /// Starts a new session of a provider that does not need to be in the config.
+    fn spawn_with(
+        &mut self,
+        provider: crate::provider::Provider,
+        cwd: Option<PathBuf>,
+        focus: bool,
+        extra_args: Vec<String>,
+    ) -> Result<String> {
         let id = format!("s{}", self.next_id);
         self.next_id += 1;
         let cwd = match cwd {
@@ -357,6 +368,39 @@ impl Manager {
             }
             s.queue.push_back(prompt);
         }
+    }
+
+    /// Opens a read-only viewer tile for one task of an orchestrator run, under
+    /// the orchestrator session `parent_id`. The viewer is `tail-worker.js`.
+    /// It shows the live work of the task and puts its state in the title.
+    pub fn open_task_viewer(&mut self, parent_id: &str, repo: &std::path::Path, run: &str, task: &str) -> Result<String> {
+        let cfg = self.config.orchestrator.clone();
+        let script = cfg.scripts_dir().join("tail-worker.js");
+        let provider = crate::provider::Provider {
+            name: "orch-task".into(),
+            label: format!("Task {task}"),
+            icon: "⚙".into(),
+            color: "#60a5fa".into(),
+            command: cfg.node.clone(),
+            args: vec![
+                script.display().to_string(),
+                "--repo".into(),
+                repo.display().to_string(),
+                "--task".into(),
+                task.into(),
+                "--run".into(),
+                run.into(),
+                "--stay".into(),
+            ],
+            env: cfg.env.clone(),
+            submit: "\\r".into(),
+            ..Default::default()
+        };
+        let id = self.spawn_with(provider, Some(repo.to_path_buf()), false, Vec::new())?;
+        let s = self.sessions.last_mut().expect("the viewer was pushed");
+        s.read_only = true;
+        s.parent = Some(parent_id.to_string());
+        Ok(id)
     }
 
     /// Starts an orchestrator session of `provider` with its `orch_args`, and
@@ -704,16 +748,37 @@ impl Manager {
             let (tx, app, repo, run, base, sid) =
                 (self.report_tx.clone(), self.app.clone(), r.repo.clone(), r.run.clone(), r.base.clone(), r.session_id.clone());
             std::thread::spawn(move || {
-                let _ = tx.send((sid, crate::orch::report(&app, &repo, &run, &base, code)));
+                let prompt = crate::orch::report(&app, &repo, &run, &base, code);
+                let _ = tx.send((sid, run, prompt));
             });
         }
-        while let Ok((sid, prompt)) = self.report_rx.try_recv() {
+        while let Ok((sid, run, prompt)) = self.report_rx.try_recv() {
+            if let Some(r) = self.orch_runs.iter_mut().find(|r| r.session_id == sid && r.run == run) {
+                r.report = Some(prompt.clone());
+            }
             match self.index_of(&sid) {
                 Some(i) => {
                     self.enqueue(i, prompt);
                     self.notify(format!("Session {}: the orchestrator run ended. RUN REPORT queued.", i + 1));
                 }
                 None => tracing::warn!("the RUN REPORT for the closed session {sid} is dropped"),
+            }
+        }
+        // The task tiles of a run close when its RUN REPORT has gone to the agent.
+        let mut close = Vec::new();
+        for r in &mut self.orch_runs {
+            let Some(report) = &r.report else { continue };
+            if r.tiles.is_empty() {
+                continue;
+            }
+            let waiting = self.sessions.iter().any(|s| s.id == r.session_id && s.queue.iter().any(|q| q == report));
+            if !waiting {
+                close.append(&mut r.tiles);
+            }
+        }
+        for id in close {
+            if let Some(i) = self.index_of(&id) {
+                self.close(i);
             }
         }
     }

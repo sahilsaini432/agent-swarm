@@ -33,6 +33,10 @@ pub struct OrchRun {
     pub started: Instant,
     /// The exit code of the scheduler, when it ended. -1 = no code.
     pub exit: Option<i32>,
+    /// The ids of the viewer sessions of the tasks. They close after the report.
+    pub tiles: Vec<String>,
+    /// The RUN REPORT prompt, when it is made.
+    pub report: Option<String>,
 }
 
 /// Returns the first prompt of an orchestrator session: one line that names
@@ -234,7 +238,23 @@ pub fn tool_run(shared: &Shared, caller: &str, plan: Value) -> String {
             child,
             started: Instant::now(),
             exit: None,
+            tiles: Vec::new(),
+            report: None,
         });
+        // One read-only tile for each task, under the orchestrator session.
+        let ids: Vec<String> = dry["tasks"]
+            .as_array()
+            .map(|t| t.iter().filter_map(|x| x["id"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let repo = m.orch_runs.last().expect("the run was pushed").repo.clone();
+        let mut tiles = Vec::new();
+        for id in &ids {
+            match m.open_task_viewer(caller, &repo, &run, id) {
+                Ok(sid) => tiles.push(sid),
+                Err(e) => tracing::warn!("cannot open the viewer of task {id}: {e:#}"),
+            }
+        }
+        m.orch_runs.last_mut().expect("the run was pushed").tiles = tiles;
         let num = m.index_of(caller).map_or(0, |i| i + 1);
         m.notify(format!("Session {num}: orchestrator run {run} started."));
         Ok(format!(
@@ -550,6 +570,15 @@ args = ["/q", "/k", "prompt $G"]
         assert!(started.starts_with("Run ra started"), "{started}");
         assert!(tool_run(&shared, "s1", plan).contains("still active"));
         assert!(std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap().contains(".orchestrator/"));
+        {
+            // A read-only viewer tile for the task, under the orchestrator session.
+            let m = shared.lock().unwrap();
+            assert_eq!(m.sessions.len(), 3);
+            let v = &m.sessions[2];
+            assert!(v.read_only && v.parent.as_deref() == Some("s1"));
+            assert_eq!(m.list()[2].role.as_deref(), Some("viewer"));
+            assert_eq!(m.orch_runs[0].tiles, vec![v.id.clone()]);
+        }
 
         // Wait for the RUN REPORT on the queue of the orchestrator session.
         let t0 = Instant::now();
@@ -568,6 +597,30 @@ args = ["/q", "/k", "prompt $G"]
         assert!(report.contains("- T1 done · model small · 1 attempt(s)"), "{report}");
         assert!(report.contains("Final check: pass.") && report.contains("T1.txt"), "{report}");
         assert!(report.contains("git merge orch/ra/main"), "{report}");
+        {
+            // The viewer shows the task and puts its state in the title.
+            let t0 = Instant::now();
+            loop {
+                let (head, text) = {
+                    let m = shared.lock().unwrap();
+                    (m.sessions[2].heading().unwrap_or_default(), m.sessions[2].output_text(60))
+                };
+                if head.contains("merged") && text.contains("edited T1.txt") {
+                    assert!(head.starts_with("T1 · new · small"), "{head}");
+                    break;
+                }
+                assert!(t0.elapsed().as_secs() < 15, "viewer: {head}\n{text}");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            // The tile stays while the report waits. It closes when the report goes to the agent.
+            let mut m = shared.lock().unwrap();
+            m.tick_orch();
+            assert_eq!(m.sessions.len(), 3);
+            m.sessions[0].queue.retain(|q| !q.contains("RUN REPORT"));
+            m.tick_orch();
+            assert_eq!(m.sessions.len(), 2, "the viewer closed");
+            assert!(m.orch_runs[0].tiles.is_empty());
+        }
 
         let st: Value = serde_json::from_str(&tool_status(&shared, "s1")).unwrap();
         assert_eq!(st["tasks"]["T1"]["state"], "done");

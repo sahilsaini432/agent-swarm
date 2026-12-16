@@ -653,6 +653,11 @@ impl App {
                         let step = if next { 1 } else { n - 1 };
                         m.select((m.selected + step) % n);
                     }
+                } else if m.current().is_some_and(|s| s.read_only) {
+                    let msg = "This tile is read-only: it shows the live work of an orchestrator task.";
+                    if m.notice() != Some(msg) {
+                        m.notify(msg);
+                    }
                 } else if let Some(s) = m.current() {
                     // Typing returns the view to the live screen.
                     if let Ok(mut p) = s.parser.lock() {
