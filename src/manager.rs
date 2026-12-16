@@ -34,6 +34,11 @@ pub struct Manager {
     /// The id of a planner session whose plan the user must examine now. The
     /// UI opens the plan review for it. A waiting plan hook sets it.
     pub review_request: Option<String>,
+    /// The scheduler processes of the orchestrator sessions.
+    pub orch_runs: Vec<crate::orch::OrchRun>,
+    /// RUN REPORT prompts that background threads made: (session id, prompt).
+    report_tx: Sender<(String, String)>,
+    report_rx: Receiver<(String, String)>,
     snap_tx: Sender<Snapshot>,
     snap_rx: Receiver<Snapshot>,
     notice: Option<(String, Instant)>,
@@ -78,7 +83,11 @@ pub struct SessionInfo {
 impl Manager {
     pub fn new(app: String, config: Config, mcp_base: String) -> Self {
         let (snap_tx, snap_rx) = channel();
+        let (report_tx, report_rx) = channel();
         Self {
+            orch_runs: Vec::new(),
+            report_tx,
+            report_rx,
             workers: Vec::new(),
             plans: Vec::new(),
             review_request: None,
@@ -672,6 +681,41 @@ impl Manager {
         self.tick_plans();
         self.close_exited();
         self.tick_handoffs();
+        self.tick_orch();
+    }
+
+    /// Finds the scheduler processes that ended. A background thread makes the
+    /// RUN REPORT (it runs git), and the next tick queues it on the session.
+    pub fn tick_orch(&mut self) {
+        for r in &mut self.orch_runs {
+            if r.exit.is_some() {
+                continue;
+            }
+            let code = match r.child.try_wait() {
+                Ok(Some(st)) => st.code().unwrap_or(-1),
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("cannot read the state of the scheduler of run {}: {e}", r.run);
+                    -1
+                }
+            };
+            r.exit = Some(code);
+            tracing::info!("orchestrator run {} ended with exit {code}", r.run);
+            let (tx, app, repo, run, base, sid) =
+                (self.report_tx.clone(), self.app.clone(), r.repo.clone(), r.run.clone(), r.base.clone(), r.session_id.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send((sid, crate::orch::report(&app, &repo, &run, &base, code)));
+            });
+        }
+        while let Ok((sid, prompt)) = self.report_rx.try_recv() {
+            match self.index_of(&sid) {
+                Some(i) => {
+                    self.enqueue(i, prompt);
+                    self.notify(format!("Session {}: the orchestrator run ended. RUN REPORT queued.", i + 1));
+                }
+                None => tracing::warn!("the RUN REPORT for the closed session {sid} is dropped"),
+            }
+        }
     }
 
     /// Finds the finished workers and sends their reports to the parents.

@@ -43,6 +43,8 @@ prompt_file = "~/.claude/skills/orchestrator/orchestrator-prompt.md"
 node = "node"
 # The llama-server port for runs from this program. Use a port that no other server uses.
 port = 8092
+# Extra env vars for the scripts (optional), for example:
+# env = { ORCH_LLAMA_SERVER = "C:/llama/llama-server.exe" }
 
 [[provider]]
 name = "claude"
@@ -134,6 +136,9 @@ pub struct OrchConfig {
     pub node: String,
     #[serde(default = "default_orch_port")]
     pub port: u16,
+    /// Extra env vars for the scripts, for example `ORCH_LLAMA_SERVER`.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for OrchConfig {
@@ -143,6 +148,7 @@ impl Default for OrchConfig {
             prompt_file: default_orch_prompt(),
             node: default_node(),
             port: default_orch_port(),
+            env: Default::default(),
         }
     }
 }
