@@ -303,6 +303,9 @@ fn status_spans(s: &Session, m: &Manager) -> Vec<Span<'static>> {
         Status::Exited => ("✕", Color::Red),
     };
     let mut spans = vec![Span::styled(dot, Style::default().fg(dot_color))];
+    if s.orchestrator {
+        spans.push(Span::styled("◆", Style::default().fg(Color::LightMagenta)));
+    }
     if !s.queue.is_empty() {
         spans.push(Span::styled(format!("{}", s.queue.len().min(9)), Style::default().fg(Color::Cyan)));
     }

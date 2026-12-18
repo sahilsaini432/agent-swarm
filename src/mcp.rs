@@ -74,6 +74,43 @@ pub struct PlanArgs {
     pub plan: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OrchRunArgs {
+    #[schemars(description = "The plan: { run, base?, verify?, tasks: [{ id, title, kind?, model, budget, prompt_text, verify, files_write, dependsOn, complexity }] }. Give each task prompt as text in prompt_text.")]
+    pub plan: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OrchEstimateArgs {
+    #[schemars(description = "The complexity level of the task: S, M or L.")]
+    pub level: String,
+    #[schemars(description = "The repo files that the worker must read, relative to the repo root.")]
+    pub files: Option<Vec<String>>,
+    #[schemars(description = "The prompt of the task.")]
+    pub prompt_text: Option<String>,
+    #[schemars(description = "The expected number of edit and check loops. Optional.")]
+    pub loops: Option<u32>,
+    #[schemars(description = "The model of the task, for the cap of its context. Optional.")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OrchStopArgs {
+    #[schemars(description = "\"now\": stop all workers at once. \"graceful\": start no new job and let the running workers finish.")]
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OrchCleanupArgs {
+    #[schemars(description = "The run name.")]
+    pub run: String,
+}
+
+/// Runs an orch_* tool on a blocking thread: the tools start git and node.
+async fn blocking<F: FnOnce() -> String + Send + 'static>(f: F) -> String {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| format!("error: {e}"))
+}
+
 #[tool_router]
 impl AgentTools {
     pub fn new(caller: String, shared: Shared) -> Self {
@@ -103,6 +140,9 @@ impl AgentTools {
         };
         if m.sessions[index].id == self.caller {
             return "error: the target is your own session.".into();
+        }
+        if m.sessions[index].read_only {
+            return format!("error: session {} is a read-only viewer. It cannot take prompts.", index + 1);
         }
         let from = m
             .index_of(&self.caller)
@@ -172,6 +212,37 @@ impl AgentTools {
     fn list_workers(&self) -> String {
         let m = self.shared.lock().unwrap();
         serde_json::to_string_pretty(&m.workers_of(&self.caller)).unwrap_or_default()
+    }
+
+    #[tool(description = "Orchestrator sessions only. Check a plan of tasks with a dry run, then start the run: local models do the tasks in git worktrees, and the results merge into orch/<run>/main. You get a RUN REPORT prompt when the run ends.")]
+    async fn orch_run(&self, Parameters(a): Parameters<OrchRunArgs>) -> String {
+        let (s, c) = (self.shared.clone(), self.caller.clone());
+        blocking(move || crate::orch::tool_run(&s, &c, a.plan)).await
+    }
+
+    #[tool(description = "Orchestrator sessions only. The state of the current run: the loaded model, each task with its state, attempts and peak tokens, and the final check.", annotations(read_only_hint = true))]
+    async fn orch_status(&self) -> String {
+        let (s, c) = (self.shared.clone(), self.caller.clone());
+        blocking(move || crate::orch::tool_status(&s, &c)).await
+    }
+
+    #[tool(description = "Orchestrator sessions only. Stop the current run: mode \"now\" or \"graceful\".")]
+    async fn orch_stop(&self, Parameters(a): Parameters<OrchStopArgs>) -> String {
+        let (s, c) = (self.shared.clone(), self.caller.clone());
+        blocking(move || crate::orch::tool_stop(&s, &c, &a.mode)).await
+    }
+
+    #[tool(description = "Orchestrator sessions only. Remove the task worktrees and branches of a run that ended. The branch orch/<run>/main stays.")]
+    async fn orch_cleanup(&self, Parameters(a): Parameters<OrchCleanupArgs>) -> String {
+        let (s, c) = (self.shared.clone(), self.caller.clone());
+        blocking(move || crate::orch::tool_cleanup(&s, &c, &a.run)).await
+    }
+
+    #[tool(description = "Orchestrator sessions only. The context budget (tokens) of one task, from its level, the files that it reads and its prompt.", annotations(read_only_hint = true))]
+    async fn orch_estimate(&self, Parameters(a): Parameters<OrchEstimateArgs>) -> String {
+        let (s, c) = (self.shared.clone(), self.caller.clone());
+        let args = crate::orch::EstimateArgs { level: a.level, files: a.files.unwrap_or_default(), prompt_text: a.prompt_text, loops: a.loops, model: a.model };
+        blocking(move || crate::orch::tool_estimate(&s, &c, args)).await
     }
 
     #[tool(description = "Give the report of your worker task to the parent session. Use this tool only after a WORKER TASK from the multiplexer.")]
@@ -391,6 +462,11 @@ args = ["/q", "/k", "prompt $G"]
             "list_workers",
             "finish_task",
             "submit_plan",
+            "orch_run",
+            "orch_status",
+            "orch_stop",
+            "orch_cleanup",
+            "orch_estimate",
         ] {
             assert!(list.contains(t), "tool {t} is missing: {list}");
         }

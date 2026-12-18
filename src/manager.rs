@@ -34,6 +34,11 @@ pub struct Manager {
     /// The id of a planner session whose plan the user must examine now. The
     /// UI opens the plan review for it. A waiting plan hook sets it.
     pub review_request: Option<String>,
+    /// The scheduler processes of the orchestrator sessions.
+    pub orch_runs: Vec<crate::orch::OrchRun>,
+    /// RUN REPORT prompts that background threads made: (session id, run, prompt).
+    report_tx: Sender<(String, String, String)>,
+    report_rx: Receiver<(String, String, String)>,
     snap_tx: Sender<Snapshot>,
     snap_rx: Receiver<Snapshot>,
     notice: Option<(String, Instant)>,
@@ -69,7 +74,8 @@ pub struct SessionInfo {
     pub status: String,
     pub queued: usize,
     pub cwd: String,
-    /// "worker" if a parent session started this session for one task.
+    /// "worker" if a parent session started this session for one task,
+    /// "planner", "orchestrator", or "viewer" for a read-only session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
 }
@@ -77,7 +83,11 @@ pub struct SessionInfo {
 impl Manager {
     pub fn new(app: String, config: Config, mcp_base: String) -> Self {
         let (snap_tx, snap_rx) = channel();
+        let (report_tx, report_rx) = channel();
         Self {
+            orch_runs: Vec::new(),
+            report_tx,
+            report_rx,
             workers: Vec::new(),
             plans: Vec::new(),
             review_request: None,
@@ -135,6 +145,17 @@ impl Manager {
             .provider(provider_name)
             .cloned()
             .ok_or_else(|| anyhow!("unknown provider `{provider_name}`"))?;
+        self.spawn_with(provider, cwd, focus, extra_args)
+    }
+
+    /// Starts a new session of a provider that does not need to be in the config.
+    fn spawn_with(
+        &mut self,
+        provider: crate::provider::Provider,
+        cwd: Option<PathBuf>,
+        focus: bool,
+        extra_args: Vec<String>,
+    ) -> Result<String> {
         let id = format!("s{}", self.next_id);
         self.next_id += 1;
         let cwd = match cwd {
@@ -162,6 +183,11 @@ impl Manager {
 
     pub fn close(&mut self, index: usize) {
         if index < self.sessions.len() {
+            // An orchestrator run stops with its session. Its task tiles close when the scheduler ends.
+            if self.sessions[index].orchestrator {
+                let id = self.sessions[index].id.clone();
+                self.stop_orch_runs(Some(&id));
+            }
             let mut s = self.sessions.remove(index);
             s.kill();
             self.handoffs.retain(|h| h.source_id != s.id);
@@ -216,7 +242,11 @@ impl Manager {
                 status: s.status().as_str().to_string(),
                 queued: s.queue.len(),
                 cwd: s.cwd.display().to_string(),
-                role: if self.worker(&s.id).is_some() {
+                role: if s.orchestrator {
+                    Some("orchestrator".to_string())
+                } else if s.read_only {
+                    Some("viewer".to_string())
+                } else if self.worker(&s.id).is_some() {
                     Some("worker".to_string())
                 } else {
                     self.plan_of(&s.id).map(|_| "planner".to_string())
@@ -337,8 +367,67 @@ impl Manager {
     /// session is idle.
     pub fn enqueue(&mut self, index: usize, prompt: String) {
         if let Some(s) = self.sessions.get_mut(index) {
+            if s.read_only {
+                tracing::warn!("prompt for the read-only session {} dropped", s.id);
+                return;
+            }
             s.queue.push_back(prompt);
         }
+    }
+
+    /// Opens a read-only viewer tile for one task of an orchestrator run, under
+    /// the orchestrator session `parent_id`. The viewer is `tail-worker.js`.
+    /// It shows the live work of the task and puts its state in the title.
+    pub fn open_task_viewer(&mut self, parent_id: &str, repo: &std::path::Path, run: &str, task: &str) -> Result<String> {
+        let cfg = self.config.orchestrator.clone();
+        let script = cfg.scripts_dir().join("tail-worker.js");
+        let provider = crate::provider::Provider {
+            name: "orch-task".into(),
+            label: format!("Task {task}"),
+            icon: "⚙".into(),
+            color: "#60a5fa".into(),
+            command: cfg.node.clone(),
+            args: vec![
+                script.display().to_string(),
+                "--repo".into(),
+                repo.display().to_string(),
+                "--task".into(),
+                task.into(),
+                "--run".into(),
+                run.into(),
+                "--stay".into(),
+            ],
+            env: cfg.env.clone(),
+            submit: "\\r".into(),
+            ..Default::default()
+        };
+        let id = self.spawn_with(provider, Some(repo.to_path_buf()), false, Vec::new())?;
+        let s = self.sessions.last_mut().expect("the viewer was pushed");
+        s.read_only = true;
+        s.parent = Some(parent_id.to_string());
+        Ok(id)
+    }
+
+    /// Starts an orchestrator session of `provider` with its `orch_args`, and
+    /// queues the orchestrator instructions as its first prompt. Returns its id.
+    pub fn start_orchestrator(&mut self, provider: &str, cwd: Option<PathBuf>, focus: bool) -> Result<String> {
+        let p = self.config.provider(provider).cloned().ok_or_else(|| anyhow!("unknown provider `{provider}`"))?;
+        if !p.orchestrator {
+            return Err(anyhow!(
+                "`{}` is not an orchestrator provider. Set `orchestrator = true` in its config",
+                p.name
+            ));
+        }
+        if !p.has_mcp() {
+            return Err(anyhow!("`{}` has no `mcp_config`. An orchestrator session needs the MCP tools", p.name));
+        }
+        let prompt = crate::orch::first_prompt(&self.app, &self.config.orchestrator)?;
+        let id = self.create_opts(&p.name, cwd, focus, p.orch_args.clone())?;
+        let idx = self.sessions.len() - 1;
+        self.sessions[idx].orchestrator = true;
+        self.enqueue(idx, prompt);
+        self.notify(format!("Orchestrator session {} ({}) started.", idx + 1, p.display_name()));
+        Ok(id)
     }
 
     /// Starts a handoff from the session at `index` to `target_provider`.
@@ -641,6 +730,99 @@ impl Manager {
         self.tick_plans();
         self.close_exited();
         self.tick_handoffs();
+        self.tick_orch();
+    }
+
+    /// The number of orchestrator runs whose scheduler still runs.
+    pub fn active_orch_runs(&self) -> usize {
+        self.orch_runs.iter().filter(|r| r.exit.is_none()).count()
+    }
+
+    /// Writes the stop file `now` for the active runs of the session
+    /// `session_id`, or of all sessions. The schedulers stop their workers and
+    /// their llama-server, then exit.
+    pub fn stop_orch_runs(&mut self, session_id: Option<&str>) {
+        for r in self.orch_runs.iter().filter(|r| r.exit.is_none() && session_id.is_none_or(|id| r.session_id == id)) {
+            match crate::orch::write_stop(&r.repo, "now") {
+                Ok(()) => tracing::info!("stop file written for run {}", r.run),
+                Err(e) => tracing::warn!("cannot write the stop file of run {}: {e}", r.run),
+            }
+        }
+    }
+
+    /// The status bar text of the run of the session `id`: its orchestrator
+    /// run, or the run of a task tile.
+    pub fn orch_badge(&self, id: &str) -> Option<String> {
+        let r = self.orch_runs.iter().rev().find(|r| r.session_id == id || r.tiles.iter().any(|t| t == id))?;
+        Some(match r.exit {
+            None => r.summary.clone(),
+            Some(c) => format!("{} · ended (exit {c})", r.summary),
+        })
+    }
+
+    /// Finds the scheduler processes that ended. A background thread makes the
+    /// RUN REPORT (it runs git), and the next tick queues it on the session.
+    pub fn tick_orch(&mut self) {
+        for r in &mut self.orch_runs {
+            // Read run.json at most once a second, while the run is active.
+            if (r.exit.is_none() || r.summary_at.is_none()) && r.summary_at.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+                if let Some(s) = crate::orch::summary_of(&r.repo, &r.run) {
+                    r.summary = s;
+                }
+                r.summary_at = Some(Instant::now());
+            }
+            if r.exit.is_some() {
+                continue;
+            }
+            let code = match r.child.try_wait() {
+                Ok(Some(st)) => st.code().unwrap_or(-1),
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("cannot read the state of the scheduler of run {}: {e}", r.run);
+                    -1
+                }
+            };
+            r.exit = Some(code);
+            if let Some(s) = crate::orch::summary_of(&r.repo, &r.run) {
+                r.summary = s;
+            }
+            tracing::info!("orchestrator run {} ended with exit {code}", r.run);
+            let (tx, app, repo, run, base, sid) =
+                (self.report_tx.clone(), self.app.clone(), r.repo.clone(), r.run.clone(), r.base.clone(), r.session_id.clone());
+            std::thread::spawn(move || {
+                let prompt = crate::orch::report(&app, &repo, &run, &base, code);
+                let _ = tx.send((sid, run, prompt));
+            });
+        }
+        while let Ok((sid, run, prompt)) = self.report_rx.try_recv() {
+            if let Some(r) = self.orch_runs.iter_mut().find(|r| r.session_id == sid && r.run == run) {
+                r.report = Some(prompt.clone());
+            }
+            match self.index_of(&sid) {
+                Some(i) => {
+                    self.enqueue(i, prompt);
+                    self.notify(format!("Session {}: the orchestrator run ended. RUN REPORT queued.", i + 1));
+                }
+                None => tracing::warn!("the RUN REPORT for the closed session {sid} is dropped"),
+            }
+        }
+        // The task tiles of a run close when its RUN REPORT has gone to the agent.
+        let mut close = Vec::new();
+        for r in &mut self.orch_runs {
+            let Some(report) = &r.report else { continue };
+            if r.tiles.is_empty() {
+                continue;
+            }
+            let waiting = self.sessions.iter().any(|s| s.id == r.session_id && s.queue.iter().any(|q| q == report));
+            if !waiting {
+                close.append(&mut r.tiles);
+            }
+        }
+        for id in close {
+            if let Some(i) = self.index_of(&id) {
+                self.close(i);
+            }
+        }
     }
 
     /// Finds the finished workers and sends their reports to the parents.
@@ -875,6 +1057,67 @@ mod tests {
         assert_eq!(resolve_target(&k, "OpenCode", None), Some(1));
         assert_eq!(resolve_target(&k, "claude code", None), Some(0));
         assert_eq!(resolve_target(&k, "gemini", None), None);
+    }
+
+    /// Starts real `cmd` sessions: an orchestrator session and a read-only session.
+    #[cfg(windows)]
+    #[test]
+    fn orchestrator_session_gets_its_args_and_prompt_and_viewers_get_no_input() {
+        let dir = std::env::temp_dir().join(format!("asm-orch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = dir.join("prompt.md");
+        std::fs::write(&prompt, "# ORCHESTRATOR SESSION\nORCH_BODY_MARK\n").unwrap();
+        let cfg = Config::parse(&format!(
+            r#"
+[orchestrator]
+prompt_file = "{}"
+[[provider]]
+name = "os"
+command = "cmd"
+args = ["/q", "/k", "prompt", "$G"]
+mcp_config = '{{"url":"{{mcp_url}}"}}'
+orchestrator = true
+orch_args = ["ORCH_ARG_MARK"]
+[[provider]]
+name = "plain"
+command = "cmd"
+args = ["/q", "/k", "prompt $G"]
+mcp_config = '{{"url":"{{mcp_url}}"}}'
+"#,
+            prompt.display().to_string().replace('\\', "/")
+        ))
+        .unwrap();
+        let mut m = Manager::new("asmorch".into(), cfg, "http://127.0.0.1:9".into());
+
+        let e = m.start_orchestrator("plain", Some(dir.clone()), true).unwrap_err();
+        assert!(format!("{e:#}").contains("not an orchestrator provider"));
+        assert!(m.sessions.is_empty());
+
+        m.start_orchestrator("os", Some(dir.clone()), true).unwrap();
+        let s = &m.sessions[0];
+        assert!(s.orchestrator && !s.read_only);
+        let q = s.queue.front().cloned().unwrap_or_default();
+        assert!(q.starts_with("[asmorch] This is an orchestrator session.") && q.contains("ORCH_BODY_MARK"), "{q}");
+        assert_eq!(m.list()[0].role.as_deref(), Some("orchestrator"));
+        // The orch_args go after the provider args: the prompt of cmd shows the mark.
+        let start = Instant::now();
+        while !m.sessions[0].output_text(20).contains("ORCH_ARG_MARK") && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(m.sessions[0].output_text(20).contains("ORCH_ARG_MARK"), "{}", m.sessions[0].output_text(20));
+
+        m.create("plain", Some(dir.clone())).unwrap();
+        m.sessions[1].read_only = true;
+        m.enqueue(1, "dropped".into());
+        assert!(m.sessions[1].queue.is_empty());
+        assert_eq!(m.list()[1].role.as_deref(), Some("viewer"));
+
+        // A missing prompt file stops the start before a session opens.
+        m.config.orchestrator.prompt_file = dir.join("none.md").display().to_string();
+        assert!(m.start_orchestrator("os", Some(dir.clone()), true).is_err());
+        assert_eq!(m.sessions.len(), 2);
+        m.sessions.clear();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

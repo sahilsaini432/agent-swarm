@@ -87,6 +87,9 @@ pub struct Pick {
 pub struct App {
     pub mode: Mode,
     pub quit: bool,
+    /// Set when the user quits while orchestrator runs are active. The app
+    /// quits when the schedulers have ended, or after `ORCH_QUIT_WAIT`.
+    pub quitting: Option<Instant>,
     pub prefix: char,
     /// Screen areas of the pick targets (tiles and rows of the pick list):
     /// (area, index in `Pick.items`).
@@ -140,6 +143,7 @@ impl App {
         Self {
             mode: Mode::Normal,
             quit: false,
+            quitting: None,
             prefix,
             pick_hits: Vec::new(),
             pane: Rect::default(),
@@ -167,12 +171,17 @@ impl App {
     }
 
     fn open_new_session(&mut self, m: &Manager) {
-        let items = m
+        let mut items: Vec<(String, String)> = m
             .config
             .providers
             .iter()
             .map(|p| (p.name.clone(), format!("{}  {}  ({})", p.icon_text(), p.display_name(), p.command)))
             .collect();
+        // An orchestrator session plans the work and local models write the code.
+        // The key starts with "orch:".
+        items.extend(m.config.providers.iter().filter(|p| p.orchestrator).map(|p| {
+            (format!("orch:{}", p.name), format!("◆  Orchestrator session · {}", p.display_name()))
+        }));
         self.mode = Mode::Palette(Palette {
             kind: PaletteKind::NewSession,
             title: " New session: select a provider ".into(),
@@ -648,6 +657,11 @@ impl App {
                         let step = if next { 1 } else { n - 1 };
                         m.select((m.selected + step) % n);
                     }
+                } else if m.current().is_some_and(|s| s.read_only) {
+                    let msg = "This tile is read-only: it shows the live work of an orchestrator task.";
+                    if m.notice() != Some(msg) {
+                        m.notify(msg);
+                    }
                 } else if let Some(s) = m.current() {
                     // Typing returns the view to the live screen.
                     if let Ok(mut p) = s.parser.lock() {
@@ -667,6 +681,11 @@ impl App {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     match c {
                         Confirm::Close(i) => m.close(i),
+                        Confirm::Quit if m.active_orch_runs() > 0 => {
+                            m.stop_orch_runs(None);
+                            self.quitting = Some(Instant::now());
+                            m.notify("Stopping the orchestrator runs before quit...");
+                        }
                         Confirm::Quit => self.quit = true,
                     }
                 }
@@ -880,12 +899,20 @@ impl App {
     fn choose(&mut self, p: Palette, m: &mut Manager) {
         let key = p.items.get(p.selected).map(|(k, _)| k.clone());
         match p.kind {
-            PaletteKind::NewSession => {
-                if let Some(name) = key
-                    && let Err(e) = m.create(&name, None) {
+            PaletteKind::NewSession => match key {
+                Some(k) if k.starts_with("orch:") => {
+                    let name = &k["orch:".len()..];
+                    if let Err(e) = m.start_orchestrator(name, None, true) {
+                        m.notify(format!("Cannot start the orchestrator session: {e:#}"));
+                    }
+                }
+                Some(name) => {
+                    if let Err(e) = m.create(&name, None) {
                         m.notify(format!("Cannot start `{name}`: {e:#}"));
                     }
-            }
+                }
+                None => {}
+            },
             PaletteKind::WorkerProvider => {
                 if let Some(provider) = key {
                     let label = p.items[p.selected].1.clone();
@@ -1024,6 +1051,9 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// The longest wait at quit for the orchestrator schedulers to stop.
+const ORCH_QUIT_WAIT: Duration = Duration::from_secs(30);
+
 /// Runs the UI until the user quits.
 pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -> Result<()> {
     let prefix = shared.lock().unwrap().config.prefix_char();
@@ -1048,6 +1078,14 @@ pub fn run(terminal: &mut DefaultTerminal, shared: Shared, start: Vec<String>) -
         {
             let mut m = shared.lock().unwrap();
             m.tick();
+            if let Some(t) = app.quitting
+                && (m.active_orch_runs() == 0 || t.elapsed() >= ORCH_QUIT_WAIT)
+            {
+                if m.active_orch_runs() > 0 {
+                    tracing::warn!("quit: {} scheduler(s) did not stop in time. They stop alone.", m.active_orch_runs());
+                }
+                app.quit = true;
+            }
             app.check_review(&mut m);
             app.track_status(&m);
             terminal.draw(|f| ui::draw(f, &mut app, &mut m))?;

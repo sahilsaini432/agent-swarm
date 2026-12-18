@@ -8,6 +8,7 @@ mod handoff;
 mod input;
 mod manager;
 mod mcp;
+mod orch;
 mod plan;
 mod provider;
 mod session;

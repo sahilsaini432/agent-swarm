@@ -77,6 +77,11 @@ pub struct Session {
     hook_file: Option<PathBuf>,
     /// The id of the session that started this one by a handoff, or `None`.
     pub parent: Option<String>,
+    /// An orchestrator session: it plans and starts runs of local workers.
+    pub orchestrator: bool,
+    /// A viewer session (for example the live log of an orchestrator task).
+    /// It gets no keys, no pastes and no prompts.
+    pub read_only: bool,
 }
 
 /// Settings that `Session::spawn` needs.
@@ -194,10 +199,16 @@ impl Session {
             mcp_file,
             hook_file,
             parent: None,
+            orchestrator: false,
+            read_only: false,
         })
     }
 
+    /// Writes bytes to the PTY. A read-only session drops them.
     pub fn write_bytes(&self, bytes: &[u8]) {
+        if self.read_only {
+            return;
+        }
         if let Ok(mut w) = self.writer.lock() {
             let _ = w.write_all(bytes);
             let _ = w.flush();
